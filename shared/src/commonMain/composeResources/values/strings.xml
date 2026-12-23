@@ -3719,6 +3719,16 @@
     <string name="downloaded_episodes">Downloaded episodes</string>
     <!-- Translators: Empty-state message for no subscribed channels in the Library. -->
     <string name="no_subscribed_channels">No subscribed channels</string>
+    <!-- Translators: Bottom navigation tab and page title for new music from the artists the user subscribes to. -->
+    <string name="subscriptions">Subscriptions</string>
+    <!-- Translators: Toggle on the Subscriptions page that hides songs the user has already played. -->
+    <string name="hide_listened">Hide listened</string>
+    <!-- Translators: Empty-state message on the Subscriptions page when subscribed artists released nothing in the past 30 days. -->
+    <string name="subscriptions_no_recent_releases">No new releases in the past month</string>
+    <!-- Translators: Empty-state message on the Subscriptions page when every new release is hidden because it was already played. -->
+    <string name="subscriptions_all_listened">You have listened to every new release</string>
+    <!-- Translators: Error message on the Subscriptions page when new releases could not be loaded. -->
+    <string name="subscriptions_load_failed">Could not load new releases. Check your connection and try again.</string>
     <!-- Translators: Empty-state message for no downloaded episodes in the Library. -->
     <string name="no_downloaded_episodes">No downloaded episodes</string>
     <!-- Translators: Label for filter episodes in the Library. -->

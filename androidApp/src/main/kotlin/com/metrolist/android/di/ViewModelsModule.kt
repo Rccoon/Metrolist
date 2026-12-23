@@ -5,6 +5,7 @@ import com.metrolist.android.R
 import com.metrolist.android.data.PlayHistoryRepository
 import com.metrolist.android.playback.AndroidPlayerPlatformServices
 import com.metrolist.android.playback.PlayerConnection
+import com.metrolist.android.subscriptions.subscriptionsModule
 import com.metrolist.android.viewmodels.AboutArtistViewModel
 import com.metrolist.android.viewmodels.AlbumViewModel
 import com.metrolist.android.viewmodels.ArtistViewModel
@@ -30,6 +31,8 @@ import org.koin.dsl.module
 
 val viewModelsModule =
     module {
+        includes(subscriptionsModule)
+
         singleOf(::PlayHistoryRepository)
 
         viewModel { StatsViewModel(get<PlayHistoryRepository>()) }

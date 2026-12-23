@@ -180,6 +180,8 @@ import com.metrolist.android.playback.SongDownloadManager
 import com.metrolist.android.playback.isRunnable
 import com.metrolist.android.playback.resolveIncomingPlaybackSong
 import com.metrolist.android.playback.voiceSearchRequest
+import com.metrolist.android.subscriptions.SubscriptionsScreen
+import com.metrolist.android.subscriptions.SubscriptionsScrollToTop
 import com.metrolist.android.ui.component.FloatingTopAppBar
 import com.metrolist.android.ui.component.TabTopBarHeight
 import com.metrolist.android.ui.component.TopBarIconButton
@@ -278,6 +280,7 @@ import com.metrolist.shared.generated.resources.offline_mode
 import com.metrolist.shared.generated.resources.play
 import com.metrolist.shared.generated.resources.profile
 import com.metrolist.shared.generated.resources.search
+import com.metrolist.shared.generated.resources.subscriptions
 import com.metrolist.shared.generated.resources.update_pending
 import com.metrolist.shared.generated.resources.updates_action
 import com.metrolist.shared.generated.resources.updates_available_message
@@ -350,6 +353,7 @@ import com.metrolist.shared.ui.navigation.NavSharedTransitionLayout
 import com.metrolist.shared.ui.navigation.NavigationDestination
 import com.metrolist.shared.ui.navigation.Navigator
 import com.metrolist.shared.ui.navigation.Screen
+import com.metrolist.shared.ui.navigation.SubscriptionsRoute
 import com.metrolist.shared.ui.navigation.currentAdaptiveLayout
 import com.metrolist.shared.ui.navigation.isNavigationBar
 import com.metrolist.shared.ui.navigation.navigationPopupSource
@@ -489,7 +493,7 @@ fun MetrolistApp(
             onRejectPairing = AndroidDeviceConnect.manager::rejectPairing,
         )
         val initialStartRoute = remember { resolveAndPersistStartupScreen() }
-        val topLevelRoutes = remember { setOf(Screen.Home, Screen.Search, Screen.Library, Screen.EasterEgg) }
+        val topLevelRoutes = remember { setOf(Screen.Home, Screen.Search, Screen.Library, SubscriptionsRoute, Screen.EasterEgg) }
         val navigationState =
             key(navigationSaveKey) {
                 rememberNavigationState(
@@ -527,6 +531,7 @@ fun MetrolistApp(
             when (screen) {
                 Screen.Home -> homeScrollToTopEvents.tryEmit(scrollToTopSequence)
                 Screen.Library -> libraryScrollToTopEvents.tryEmit(scrollToTopSequence)
+                SubscriptionsRoute -> SubscriptionsScrollToTop.request()
                 else -> Unit
             }
         }
@@ -839,7 +844,7 @@ fun MetrolistApp(
         val immersiveContent = remember { mutableStateOf(false) }
         val shouldRenderMiniPlayer = shouldShowMiniPlayer && !shouldHideMiniPlayerForIme
 
-        val topLevelScreens = remember { setOf(Screen.Home, Screen.Library, Screen.EasterEgg) }
+        val topLevelScreens = remember { setOf(Screen.Home, Screen.Library, SubscriptionsRoute, Screen.EasterEgg) }
         val shouldShowTopBar =
             navigationState.topLevelRoute in topLevelScreens && currentRoute in topLevelScreens
 
@@ -1509,6 +1514,10 @@ fun MetrolistApp(
 
                                                                 Screen.Library -> {
                                                                     stringResource(Res.string.filter_library)
+                                                                }
+
+                                                                SubscriptionsRoute -> {
+                                                                    stringResource(Res.string.subscriptions)
                                                                 }
 
                                                                 Screen.EasterEgg -> {
@@ -2530,7 +2539,7 @@ fun resolveAndPersistStartupScreen(): Screen {
 
 fun NavKey.isVisibleNavigationScreen(): Boolean =
     when (this) {
-        Screen.Home, Screen.Search, Screen.Library, Screen.EasterEgg -> true
+        Screen.Home, Screen.Search, Screen.Library, SubscriptionsRoute, Screen.EasterEgg -> true
         else -> false
     }
 
@@ -2634,6 +2643,13 @@ fun getEntryProvider(
                     navigator.navigate(Screen.Library)
                     navigator.navigate(Screen.AutoPlaylist(type))
                 },
+            )
+        }
+
+        entry<SubscriptionsRoute>(metadata = navTabMetadata) {
+            SubscriptionsScreen(
+                onNavigateToAlbum = { albumId -> navigator.navigate(Screen.Album(albumId)) },
+                onNavigateToArtist = { artistId -> navigator.navigate(Screen.Artist(artistId)) },
             )
         }
 
