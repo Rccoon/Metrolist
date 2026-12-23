@@ -90,9 +90,11 @@ class SubscriptionsFeed internal constructor(
 ) {
     private val loadState = MutableStateFlow(LoadState())
     private val hideListened = MutableStateFlow(cache.hideListened)
+    private val audioVersions = MutableStateFlow(cache.audioVersions())
     private val merger = ReleaseMerger()
     private var accountKey: String? = null
     private var refreshJob: Job? = null
+    private var refreshAgain = false
     private var olderJob: Job? = null
 
     private val mergedReleases =
@@ -108,14 +110,23 @@ class SubscriptionsFeed internal constructor(
             mergedReleases,
             database.collectionPlayCounts().map { it.keys }.distinctUntilChanged(),
             hideListened,
+            audioVersions,
             BlockedContent.version,
-        ) { (load, artistIds, songs), playedIds, hideListened, _ ->
+        ) { (load, artistIds, songs), playedIds, hideListened, audioVersions, _ ->
             val blocked = BlockedContent.feedSnapshot()
             SubscriptionsState(
                 items =
                     songs
                         ?.filterNot { blocked.isBlocked(it.song) }
-                        ?.map { SubscriptionItem(it.song, it.recordingIds.any(playedIds::contains), it.recordingIds) },
+                        ?.map {
+                            SubscriptionItem(
+                                it.song,
+                                it.recordingIds.any { id ->
+                                    id in playedIds || audioVersions[id] in playedIds
+                                },
+                                it.recordingIds,
+                            )
+                        },
                 artistIds = artistIds,
                 hideListened = hideListened,
                 isRefreshing = load.isRefreshing,
@@ -137,6 +148,21 @@ class SubscriptionsFeed internal constructor(
         hideListened.value = hide
     }
 
+    /** The player can replace a music video with its audio version, and then only that version appears in the history. */
+    internal fun addAudioVersion(
+        videoId: String,
+        audioId: String,
+    ) {
+        if (audioVersions.value[videoId] == audioId) return
+        cache.addAudioVersion(videoId, audioId)
+        audioVersions.update { it + (videoId to audioId) }
+    }
+
+    /** Called once the failure has been shown, so that it is not shown again when the screen reopens. */
+    fun clearRefreshFailure() {
+        loadState.update { it.copy(refreshFailed = false) }
+    }
+
     /** Shows the account's saved releases and loads artists that are new or out of date. */
     fun open(accountKey: String) {
         if (this.accountKey != accountKey) {
@@ -147,12 +173,16 @@ class SubscriptionsFeed internal constructor(
             this.accountKey = accountKey
             loadState.value = LoadState()
         }
+        loadState.update { it.copy(loadOlderFailed = false) }
         refresh(force = false)
     }
 
     fun refresh(force: Boolean = true) {
         val key = accountKey ?: return
-        if (refreshJob?.isActive == true) return
+        if (refreshJob?.isActive == true) {
+            refreshAgain = true
+            return
+        }
         loadState.update { it.copy(isRefreshing = true, refreshFailed = false) }
         refreshJob =
             scope.launch(Dispatchers.Main.immediate) {
@@ -161,6 +191,11 @@ class SubscriptionsFeed internal constructor(
                     // Both jobs replace artists, so they must not run at the same time.
                     olderJob?.join()
                     failed = !refreshArtists(key, force)
+                    // An artist can be subscribed to after the list was read.
+                    while (refreshAgain) {
+                        refreshAgain = false
+                        if (!refreshArtists(key, force = false)) break
+                    }
                 } finally {
                     // Saved releases stay useful, so only a requested refresh reports a failure over them.
                     if (accountKey == key) {
@@ -191,21 +226,29 @@ class SubscriptionsFeed internal constructor(
 
     /**
      * Returns the songs after the last one in [queuedIds], going further back in time when needed.
-     * The list is empty when loading failed, and null at the end of the feed.
+     * The list is empty when loading failed, and null at the end of the feed or when the account changed.
      */
     internal suspend fun songsAfter(
+        accountKey: String,
         queuedIds: Set<String>,
         skipListened: Boolean,
     ): List<SongItem>? {
         while (true) {
             refreshJob?.join()
             olderJob?.join()
-            val releasedSince = loadState.value.releasedSince
-            val current = state.first { it.items != null && it.releasedSince == releasedSince }
+            val current = state.first { it.items != null && it.releasedSince == loadState.value.releasedSince }
+            if (this.accountKey != accountKey) return null
             val items = current.items.orEmpty()
-            val lastQueued = items.indexOfLast { item -> item.recordingIds.any(queuedIds::contains) }
-            val songs = items.drop(lastQueued + 1).filterNot { skipListened && it.isListened }.map { it.song }
-            if (songs.isNotEmpty()) return songs
+            // A queued video can move to its older audio version, so only the listed songs mark the position.
+            val lastQueued = items.indexOfLast { it.song.id in queuedIds }
+            if (lastQueued >= 0) {
+                val songs =
+                    items
+                        .drop(lastQueued + 1)
+                        .filterNot { (skipListened && it.isListened) || it.recordingIds.any(queuedIds::contains) }
+                        .map { it.song }
+                if (songs.isNotEmpty()) return songs
+            }
             if (!current.hasOlder) return null
             loadOlder()?.join()
             if (loadState.value.loadOlderFailed) return emptyList()

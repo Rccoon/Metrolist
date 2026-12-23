@@ -104,8 +104,9 @@ fun SubscriptionsScreen(
     feed: SubscriptionsFeed = koinInject(),
 ) {
     val state by feed.state.collectAsStateWithLifecycle()
-    val accountKey = with(Settings.shared) { "${dataSyncId.ifBlank { accountEmail }}|$innerTubeAuthUser" }
-    LifecycleStartEffect(feed, accountKey, state.artistIds) {
+    val accountKey = subscriptionsAccountKey()
+    val network by PlaybackNetworkStateStore.state.collectAsStateWithLifecycle()
+    LifecycleStartEffect(feed, accountKey, state.artistIds, network.connected) {
         feed.open(accountKey)
         onStopOrDispose { }
     }
@@ -113,7 +114,10 @@ fun SubscriptionsScreen(
     val context = LocalContext.current
     val loadFailedText = stringResource(Res.string.subscriptions_load_failed)
     LaunchedEffect(state.refreshFailed) {
-        if (state.refreshFailed && !state.items.isNullOrEmpty()) Toast.makeText(context, loadFailedText, Toast.LENGTH_SHORT).show()
+        if (state.refreshFailed && !state.items.isNullOrEmpty()) {
+            Toast.makeText(context, loadFailedText, Toast.LENGTH_SHORT).show()
+            feed.clearRefreshFailure()
+        }
     }
 
     val listState = rememberLazyListState()
@@ -238,6 +242,8 @@ private fun SubscriptionsList(
                 }
                 items(state.visibleItems, key = { it.song.id }, contentType = { "song" }) { item ->
                     val song = item.song
+                    // Music videos can play as their audio version, which has another ID.
+                    val isCurrent = currentSong?.id == song.id || currentSong?.originalQueueItemId == song.id
                     SwipeGestureHandler(
                         onSwipeLeft = { playerConnection?.addToQueue(song) },
                         onSwipeRight = { playerConnection?.addToQueue(song, playNext = true) },
@@ -245,11 +251,11 @@ private fun SubscriptionsList(
                     ) {
                         SongListItem(
                             song = song,
-                            modifier = if (item.isListened) Modifier.listenedHighlight() else Modifier,
+                            modifier = if (item.isListened && !isCurrent) Modifier.listenedHighlight() else Modifier,
                             onClick = { playFrom(song) },
                             onShowMenu = { menuSong = song },
-                            isCurrent = currentSong?.id == song.id,
-                            isPlaying = isPlaying && currentSong?.id == song.id,
+                            isCurrent = isCurrent,
+                            isPlaying = isPlaying && isCurrent,
                             isDownloaded = song.id in downloadedIds,
                             clickableMetadata = false,
                             showThumbnail = true,

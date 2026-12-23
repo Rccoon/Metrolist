@@ -180,6 +180,7 @@ import com.metrolist.android.playback.SongDownloadManager
 import com.metrolist.android.playback.isRunnable
 import com.metrolist.android.playback.resolveIncomingPlaybackSong
 import com.metrolist.android.playback.voiceSearchRequest
+import com.metrolist.android.subscriptions.ResumeSubscriptionsQueue
 import com.metrolist.android.subscriptions.SubscriptionsScreen
 import com.metrolist.android.subscriptions.SubscriptionsScrollToTop
 import com.metrolist.android.ui.component.FloatingTopAppBar
@@ -723,6 +724,7 @@ fun MetrolistApp(
         }
 
         val playerConnection = playbackViewModel.playerConnection
+        ResumeSubscriptionsQueue(playerConnection)
         val playbackController = remember(playerConnection) { AndroidPlaybackController(playerConnection, coroutineScope) }
         var listenTogetherManager by remember(playerConnection) {
             mutableStateOf(AndroidListenTogetherManager.currentManager)

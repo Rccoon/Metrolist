@@ -20,11 +20,25 @@ internal class SubscriptionsCache(
 ) {
     private val directory = File(context.cacheDir, "subscriptions")
     private val preferences = context.getSharedPreferences("subscriptions", Context.MODE_PRIVATE)
+    private val audioVersions = context.getSharedPreferences("subscriptions_audio_versions", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
 
     var hideListened: Boolean
         get() = preferences.getBoolean(HIDE_LISTENED, false)
         set(value) = preferences.edit { putBoolean(HIDE_LISTENED, value) }
+
+    /** The feed queue that is playing, kept so that it can continue after Android closes the app. */
+    var queue: SubscriptionsQueueMarker?
+        get() = preferences.getString(QUEUE, null)?.let { runCatching { json.decodeFromString<SubscriptionsQueueMarker>(it) }.getOrNull() }
+        set(value) = preferences.edit { putString(QUEUE, value?.let { json.encodeToString(it) }) }
+
+    fun audioVersions(): Map<String, String> =
+        audioVersions.all.mapNotNull { (id, audioId) -> (audioId as? String)?.let { id to it } }.toMap()
+
+    fun addAudioVersion(
+        videoId: String,
+        audioId: String,
+    ) = audioVersions.edit { putString(videoId, audioId) }
 
     suspend fun read(accountKey: String): Map<String, ArtistReleases> =
         withContext(Dispatchers.IO) {
@@ -81,6 +95,7 @@ internal class SubscriptionsCache(
 
     private companion object {
         const val HIDE_LISTENED = "hideListened"
+        const val QUEUE = "queue"
         val SAVED_PERIOD = 90.days.inWholeMilliseconds
     }
 }

@@ -10,5 +10,5 @@ val subscriptionsModule =
         single { SubscriptionsCache(androidContext()) }
         single { SubscriptionsRepository(get(), GlobalYouTube.innerTube, ReleaseFeedClient(GlobalYouTube.client)) }
         single { SubscriptionsFeed(get(), get(), get<CoroutineScope>(), get()) }
-        single { SubscriptionsQueue(get(), get<CoroutineScope>()) }
+        single { SubscriptionsQueue(get(), get(), get<CoroutineScope>()) }
     }

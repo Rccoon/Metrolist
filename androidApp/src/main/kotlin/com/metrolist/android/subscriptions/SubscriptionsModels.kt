@@ -33,6 +33,7 @@ internal data class Release(
 @Serializable
 internal data class AlbumReference(
     val id: String,
+    val title: String,
     val playlistId: String? = null,
     val year: Int? = null,
 )

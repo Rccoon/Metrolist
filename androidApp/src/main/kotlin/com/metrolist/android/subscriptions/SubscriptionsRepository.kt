@@ -2,14 +2,18 @@ package com.metrolist.android.subscriptions
 
 import com.metrolist.innertubex.InnerTube
 import com.metrolist.innertubex.models.YouTubeClient
+import com.metrolist.shared.api.playlistSongs
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.model.AlbumItem
+import com.metrolist.shared.model.AlbumTiny
 import com.metrolist.shared.model.ArtistItem
 import com.metrolist.shared.model.ArtistPageResult
+import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.YTItem
 import com.metrolist.shared.model.isLive
 import com.metrolist.shared.model.isOfficialMusicVideo
 import com.metrolist.shared.state.GlobalYouTubeRepository
+import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
@@ -28,17 +32,21 @@ import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import timber.log.Timber
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Instant
 
 private const val LOG_TAG = "Subscriptions"
 private const val PARALLEL_REQUESTS = 10
+private const val ALBUM_REJECTIONS_BEFORE_SKIPPING = 2
 
 // An album can be listed with its early singles before all of its songs are out.
 private val ALBUM_RECHECK_PERIOD = 90.days.inWholeMilliseconds
@@ -58,6 +66,7 @@ internal class SubscriptionsRepository(
     private val feeds: ReleaseFeedClient,
 ) {
     private val requests = Semaphore(PARALLEL_REQUESTS)
+    private val albumRejections = ConcurrentHashMap<String, Int>()
 
     val artists: Flow<List<SubscribedArtist>> =
         database
@@ -108,14 +117,16 @@ internal class SubscriptionsRepository(
         private var successes = 0
         private var failures = 0
         private var missingFeeds = 0
+        private var wasInterrupted = false
+        private var rawPage: JsonObject? = null
 
         suspend fun refresh(now: Long): ArtistLoad {
-            val page = GlobalYouTubeRepository.instance.getArtist(artist.id)
+            val page = loadPage()
             successes++
             val recentAlbums = albumDates.filterValues { it == UNDATED || it >= now - ALBUM_RECHECK_PERIOD }.keys.toSet()
             albumDates -= recentAlbums
             loadedAlbums -= recentAlbums
-            val shelves = page.albumShelves().map { it.load() }
+            val shelves = page.albumShelves().map { it.withPlaylistIds { rawPage() }.load() }
             var officialChannelId = previous.officialChannelId
             var checkedUploads = previous.checkedUploads
             attempt {
@@ -127,10 +138,20 @@ internal class SubscriptionsRepository(
                     shelves = shelves,
                     officialChannelId = officialChannelId,
                     checkedUploads = checkedUploads,
-                    fetchedAt = now,
-                    complete = failures == 0 && missingFeeds == 0,
+                    // A lost connection is not an answer, so the artist loads again as soon as the screen or the connection returns.
+                    fetchedAt = if (wasInterrupted) 0L else now,
+                    complete = failures == 0 && missingFeeds == 0 && page.sectionBrowseIds.isNotEmpty(),
                 ),
             )
+        }
+
+        // Offline and after a failed request, the repository returns a page of locally stored songs instead of an error.
+        private suspend fun loadPage(): ArtistPageResult {
+            val page = GlobalYouTubeRepository.instance.getArtist(artist.id)
+            check(PlaybackNetworkStateStore.current.connected) { "The connection was lost" }
+            check("header" in page.sections) { "The artist page is empty" }
+            check(page.sectionBrowseIds.isNotEmpty() || previous.shelves.none { it.browseId != null }) { "The artist page is a local copy" }
+            return page
         }
 
         // Previews can leave out releases from between the ones they show, so going back in time starts from the full lists.
@@ -157,13 +178,17 @@ internal class SubscriptionsRepository(
             val header = sections["header"].orEmpty().filterIsInstance<ArtistItem>()
             val title = header.firstOrNull()?.title ?: artist.name
             val seen = mutableSetOf<String>()
+            val playlistIds = previous.shelves.flatMap { it.albums }.associate { it.id to it.playlistId }
             return sections.mapNotNull { (section, items) ->
                 val albums = items.albumReferences(title).filter { seen.add(it.id) }
                 if (albums.isEmpty()) return@mapNotNull null
                 val (browseId, params) = sectionBrowseIds[section] ?: (null to null)
                 val known = previous.shelves.firstOrNull { it.browseId != null && it.browseId == browseId && it.params == params }
                 AlbumShelf(
-                    albums = (albums + known?.albums.orEmpty()).distinctBy { it.id },
+                    albums =
+                        (albums + known?.albums.orEmpty())
+                            .distinctBy { it.id }
+                            .map { it.copy(playlistId = it.playlistId ?: playlistIds[it.id]) },
                     browseId = browseId,
                     params = params,
                     isComplete = browseId == null || known?.isComplete == true,
@@ -174,7 +199,7 @@ internal class SubscriptionsRepository(
         private fun List<YTItem>.albumReferences(artistName: String): List<AlbumReference> =
             filterIsInstance<AlbumItem>()
                 .filter { album -> album.artists.isEmpty() || album.artists.any { it.id == artist.id || it.name == artistName } }
-                .map { AlbumReference(it.id, it.playlistId, it.year?.toIntOrNull()) }
+                .map { AlbumReference(it.id, it.title, it.playlistId, it.year?.toIntOrNull()) }
 
         private suspend fun AlbumShelf.load(): AlbumShelf {
             val reachedEnd = loadAlbums(albums)
@@ -192,6 +217,14 @@ internal class SubscriptionsRepository(
                         .also { check(it.isNotEmpty()) { "The full release list is unavailable" } }
                 } ?: return this
             return copy(albums = (albums + all.albumReferences(artist.name)).distinctBy { it.id }, isComplete = true)
+                .withPlaylistIds { browseRaw(browseId, params) }
+        }
+
+        // The repository leaves out the playlist of an album in a list. One response has them all, so this saves a request per album.
+        private suspend fun AlbumShelf.withPlaylistIds(loadPage: suspend () -> JsonObject): AlbumShelf {
+            if (albums.none { it.playlistId == null && it.id !in albumDates && (it.year ?: Int.MAX_VALUE) >= sinceYear }) return this
+            val playlistIds = attempt { loadPage() }?.albumPlaylistIds() ?: return this
+            return copy(albums = albums.map { it.copy(playlistId = it.playlistId ?: playlistIds[it.id]) })
         }
 
         /**
@@ -207,24 +240,42 @@ internal class SubscriptionsRepository(
         /** Returns null in place of an album that failed to load. */
         private suspend fun List<AlbumReference>.loadInParallel(): List<Boolean?> =
             coroutineScope {
-                map { album -> async { if (album.id in loadedAlbums) true else attempt { loadAlbum(album) } } }.awaitAll()
+                map { album -> async { if (album.id in loadedAlbums) true else attempt { loadAlbumOrGiveUp(album) } } }.awaitAll()
+            }
+
+        // An album that YouTube keeps rejecting must not block everything that is older.
+        private suspend fun loadAlbumOrGiveUp(album: AlbumReference): Boolean =
+            try {
+                loadAlbum(album)
+            } catch (error: Exception) {
+                if (error is CancellationException || error.isConnectionFailure() ||
+                    albumRejections.merge(album.id, 1, Int::plus) != ALBUM_REJECTIONS_BEFORE_SKIPPING
+                ) {
+                    throw error
+                }
+                albumRejections -= album.id
+                albumDates[album.id] = UNDATED
+                false
             }
 
         /** Returns false for an album that is older than [releasedSince], whose songs are not loaded yet. */
         private suspend fun loadAlbum(album: AlbumReference): Boolean {
-            val youTube = GlobalYouTubeRepository.instance
             albumDates[album.id]?.let { if (it < releasedSince) return false }
-            val playlistId = album.playlistId ?: youTube.getAlbum(album.id, loadAllPages = false)?.album?.playlistId
+            val playlistId = album.playlistId ?: browseRaw(album.id).playlistId()
             val feed = playlistId?.let { feeds.playlist(it) }
-            if (feed == null) missingFeeds++
-            val dates = feed.orEmpty().associate { it.videoId to it.releasedAt }
+            if (playlistId == null || feed == null) {
+                missingFeeds++
+                albumDates[album.id] = UNDATED
+                return false
+            }
+            val dates = feed.associate { it.videoId to it.releasedAt }
             val releasedAt = dates.values.maxOrNull() ?: UNDATED
             albumDates[album.id] = releasedAt
             if (releasedAt < releasedSince) return false
 
             // The feed stops at 15 entries, so the other songs share the date that is typical for the album.
             val typicalDate = dates.values.sorted()[dates.size / 2]
-            val songs = checkNotNull(youTube.getAlbum(album.id)) { "Album tracks are unavailable" }.songs
+            val songs = loadSongs(album, playlistId)
             releases.removeAll { it.releaseId == album.id }
             songs.forEachIndexed { index, song ->
                 if (song.isUnavailable) return@forEachIndexed
@@ -235,6 +286,23 @@ internal class SubscriptionsRepository(
             }
             loadedAlbums += album.id
             return true
+        }
+
+        // The album request would also store every song in the user's library database, so it is only the fallback for
+        // albums whose playlist comes back empty.
+        private suspend fun loadSongs(
+            album: AlbumReference,
+            playlistId: String,
+        ): List<SongItem> {
+            val youTube = GlobalYouTubeRepository.instance
+            val songs =
+                youTube
+                    .getPlaylistResult(playlistId, applyContentFilters = false, allowOfflineFallback = false)
+                    .getOrThrow()
+                    .playlistSongs()
+                    .ifEmpty { youTube.getAlbum(album.id, applyContentFilters = false)?.songs.orEmpty() }
+            check(songs.isNotEmpty()) { "Album tracks are unavailable" }
+            return songs.map { if (it.album == null) it.copy(album = AlbumTiny(album.id, album.title)) else it }
         }
 
         /** Adds new official music videos and returns the uploads that do not need another check. */
@@ -254,19 +322,26 @@ internal class SubscriptionsRepository(
 
         // Subscriptions can point at an auto-generated topic channel, whose feed is empty. The page header names the real channel.
         private suspend fun findOfficialChannelId(): String {
-            val response = innerTube.browse(YouTubeClient.WEB_REMIX, browseId = artist.id, setLogin = true)
-            check(response.status.isSuccess()) { "Artist header request failed: ${response.status.value}" }
-            val header = Json.parseToJsonElement(response.bodyAsText()).jsonObject["header"] as? JsonObject
+            val header = rawPage()["header"] as? JsonObject
             return header
                 ?.values
                 ?.firstNotNullOfOrNull { renderer ->
                     renderer
                         .child("subscriptionButton")
                         ?.child("subscribeButtonRenderer")
-                        ?.get("channelId")
-                        ?.jsonPrimitive
-                        ?.contentOrNull
+                        ?.text("channelId")
                 } ?: artist.id
+        }
+
+        private suspend fun rawPage(): JsonObject = rawPage ?: browseRaw(artist.id).also { rawPage = it }
+
+        private suspend fun browseRaw(
+            browseId: String,
+            params: String? = null,
+        ): JsonObject {
+            val response = innerTube.browse(YouTubeClient.WEB_REMIX, browseId = browseId, params = params, setLogin = true)
+            check(response.status.isSuccess()) { "Browse request failed: ${response.status.value}" }
+            return Json.parseToJsonElement(response.bodyAsText()).jsonObject
         }
 
         private suspend fun <T> attempt(block: suspend () -> T): T? =
@@ -277,9 +352,50 @@ internal class SubscriptionsRepository(
                 if (error is CancellationException) currentCoroutineContext().ensureActive()
                 Timber.tag(LOG_TAG).w("Release request failed type=%s", error::class.simpleName)
                 failures++
+                if (error.isConnectionFailure()) wasInterrupted = true
                 null
             }
     }
 }
+
+private fun Exception.isConnectionFailure() = this is IOException || !PlaybackNetworkStateStore.current.connected
+
+private fun JsonObject.albumPlaylistIds(): Map<String, String> =
+    findAll("musicTwoRowItemRenderer")
+        .filterIsInstance<JsonObject>()
+        .mapNotNull { card ->
+            val albumId = card.child("navigationEndpoint")?.child("browseEndpoint")?.text("browseId")
+            val playlistId = card.findAll("playlistId").firstNotNullOfOrNull { it.albumPlaylistId() }
+            if (albumId != null && playlistId != null) albumId to playlistId else null
+        }.toMap()
+
+private fun JsonObject.playlistId(): String? =
+    child("microformat")
+        ?.child("microformatDataRenderer")
+        ?.text("urlCanonical")
+        ?.substringAfter("list=", "")
+        ?.substringBefore('&')
+        ?.takeIf { it.isNotEmpty() }
+
+private fun JsonElement.albumPlaylistId(): String? = (this as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("OLAK5uy_") }
+
+private fun JsonElement.findAll(name: String): Sequence<JsonElement> =
+    sequence {
+        when (val element = this@findAll) {
+            is JsonObject -> {
+                element.forEach { (key, value) ->
+                    if (key == name) yield(value) else yieldAll(value.findAll(name))
+                }
+            }
+
+            is JsonArray -> {
+                element.forEach { yieldAll(it.findAll(name)) }
+            }
+
+            else -> {}
+        }
+    }
+
+private fun JsonObject.text(name: String): String? = (this[name] as? JsonPrimitive)?.contentOrNull
 
 private fun JsonElement.child(name: String): JsonObject? = (this as? JsonObject)?.get(name) as? JsonObject
