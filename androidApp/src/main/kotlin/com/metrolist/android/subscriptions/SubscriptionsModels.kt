@@ -7,9 +7,11 @@ import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.time.Duration.Companion.days
 
-internal val RELEASE_WINDOW = 30.days
-
 private const val SAME_RECORDING_TOLERANCE_SECONDS = 2L
+
+// A later compilation or anniversary edition is a release of its own, and so is a new video for an old song.
+internal val SAME_ALBUM_CYCLE_MILLIS = 180.days.inWholeMilliseconds
+private val SAME_VIDEO_CYCLE_MILLIS = 30.days.inWholeMilliseconds
 
 // Only some uploads of a recording name its soundtrack or guests, and two songs from one soundtrack share the same suffix.
 private val TITLE_CREDIT = Regex("""\s*[(\[](?:from|feat|ft|featuring)\b[^)\]]*[)\]]""", RegexOption.IGNORE_CASE)
@@ -29,83 +31,136 @@ internal data class Release(
 )
 
 @Serializable
+internal data class AlbumReference(
+    val id: String,
+    val playlistId: String? = null,
+    val year: Int? = null,
+)
+
+/** One list of albums or singles on an artist page. The page previews a few and links to the full list. */
+@Serializable
+internal data class AlbumShelf(
+    val albums: List<AlbumReference>,
+    val browseId: String? = null,
+    val params: String? = null,
+    val isComplete: Boolean = false,
+)
+
+@Serializable
 internal data class ArtistReleases(
     val releases: List<Release> = emptyList(),
+    // Every album and single released since this time is in [releases].
+    val loadedSince: Long = Long.MAX_VALUE,
+    val isExhausted: Boolean = false,
+    val shelves: List<AlbumShelf> = emptyList(),
+    val albumDates: Map<String, Long> = emptyMap(),
+    val loadedAlbums: Set<String> = emptySet(),
+    val checkedUploads: Set<String> = emptySet(),
+    val officialChannelId: String? = null,
     val fetchedAt: Long = 0L,
     // False when a feed or album request failed, so the artist is retried sooner.
     val complete: Boolean = false,
-    val officialChannelId: String? = null,
-    // Dates never change, so albums already known to be older than the window need no further requests.
-    val olderAlbums: Map<String, Long> = emptyMap(),
 )
 
 internal data class SubscriptionSong(
-    val release: Release,
+    val song: SongItem,
+    val releasedAt: Long,
+    val releaseId: String,
+    val trackIndex: Int,
     // Every upload of the recording, so playing a hidden duplicate also marks this one as listened.
     val recordingIds: Set<String>,
 )
 
-/** Merges the artists' releases newest first, keeping one entry for each recording. */
-internal fun mergeReleases(
-    artists: Collection<ArtistReleases>,
-    releasedSince: Long,
-): List<SubscriptionSong> {
-    val (videos, tracks) =
-        artists
-            .flatMap { it.releases }
-            .filter { it.releasedAt >= releasedSince }
-            .sortedWith(compareBy({ it.releasedAt }, { it.releaseId }, { it.trackIndex }))
-            .distinctBy { it.song.id }
-            .partition { it.song.isVideoSong }
-    val songs = mutableListOf<SubscriptionSong>()
-    val indexesByArtist = mutableMapOf<String, MutableList<Int>>()
+/** Merges all artists' releases newest first. Artists that did not change since the last call are not matched again. */
+internal class ReleaseMerger {
+    private val mergedArtists = mutableMapOf<String, Pair<ArtistReleases, List<SubscriptionSong>>>()
 
-    fun add(release: Release) {
-        release.song.artistKeys().forEach { indexesByArtist.getOrPut(it) { mutableListOf() } += songs.size }
-        songs += SubscriptionSong(release, setOf(release.song.id))
-    }
-
-    fun addOrMerge(
-        release: Release,
-        isSameRecording: (List<SongItem>) -> SongItem?,
-    ) {
-        val candidates = release.song.artistKeys().flatMapTo(mutableSetOf()) { indexesByArtist[it].orEmpty() }
-        val match = isSameRecording(candidates.map { songs[it].release.song.withoutTitleCredits() })
-        val index = candidates.firstOrNull { songs[it].release.song.id == match?.id }
-        if (index == null) {
-            add(release)
-        } else {
-            songs[index] = songs[index].let { it.copy(recordingIds = it.recordingIds + release.song.id) }
+    fun merge(
+        artists: Map<String, ArtistReleases>,
+        releasedSince: Long,
+    ): List<SubscriptionSong> {
+        mergedArtists.keys.retainAll(artists.keys)
+        val songs = LinkedHashMap<String, SubscriptionSong>()
+        artists.forEach { (id, releases) ->
+            val merged =
+                mergedArtists[id]?.takeIf { it.first === releases }?.second
+                    ?: mergeArtistReleases(releases.releases).also { mergedArtists[id] = releases to it }
+            // Two subscribed artists can share a release.
+            merged.forEach { song ->
+                val shared = songs[song.song.id]
+                songs[song.song.id] = shared?.copy(recordingIds = shared.recordingIds + song.recordingIds) ?: song
+            }
         }
+        return songs.values.filter { it.releasedAt >= releasedSince }.sortedWith(NewestFirst)
     }
-
-    // A single is often released again on its album.
-    tracks.forEach { release ->
-        addOrMerge(release) { candidates ->
-            MusicVideoMatcher.findBestTrackMatch(
-                release.song.withoutTitleCredits(),
-                candidates.filter { it.durationMatches(release.song) },
-            )
-        }
-    }
-    videos.forEach { release ->
-        addOrMerge(release) { candidates ->
-            val video = release.song.withoutTitleCredits()
-            val audio = candidates.filterNot { it.isVideoSong }
-            MusicVideoMatcher.findBestTrackMatch(video, audio)
-                ?: audio.firstOrNull { MusicVideoMatcher.findBestMatch(it, listOf(video)) != null }
-        }
-    }
-    return songs.sortedWith(
-        compareByDescending<SubscriptionSong> { it.release.releasedAt }
-            .thenBy { it.release.releaseId }
-            .thenBy { it.release.trackIndex },
-    )
 }
 
-private fun SongItem.artistKeys(): Set<String> = artists.flatMapTo(mutableSetOf()) { listOfNotNull(it.id, it.name.lowercase()) }
+private val NewestFirst = compareByDescending<SubscriptionSong> { it.releasedAt }.thenBy { it.releaseId }.thenBy { it.trackIndex }
+
+private class Recording(
+    val release: Release,
+) {
+    val song = release.song.withoutTitleCredits()
+    val ids = mutableSetOf(release.song.id)
+    val dates = mutableListOf(release.releasedAt)
+
+    fun add(other: Release) {
+        ids += other.song.id
+        dates += other.releasedAt
+    }
+
+    fun wasReleasedWithin(
+        period: Long,
+        releasedAt: Long,
+    ) = dates.any { abs(it - releasedAt) <= period }
+}
+
+/** Keeps one entry for each recording: the newest album version, or the audio version of a music video. */
+internal fun mergeArtistReleases(releases: List<Release>): List<SubscriptionSong> {
+    val (videos, tracks) =
+        releases
+            .sortedWith(compareByDescending<Release> { it.releasedAt }.thenBy { it.releaseId }.thenBy { it.trackIndex })
+            .partition { it.song.isVideoSong }
+    val recordings = LinkedHashMap<String, Recording>()
+
+    // A single is often released again on its album. Keeping the newer one means older pages never change newer ones.
+    tracks.forEach { release ->
+        val known = recordings[release.song.id]
+        if (known != null) {
+            known.add(release)
+            return@forEach
+        }
+        val candidates =
+            recordings.values.filter {
+                it.song.durationMatches(release.song) && it.wasReleasedWithin(SAME_ALBUM_CYCLE_MILLIS, release.releasedAt)
+            }
+        val song = release.song.withoutTitleCredits()
+        // The matcher skips remixes and live versions, because search results cannot tell them apart. Equal titles can.
+        val match =
+            candidates.firstOrNull { it.song.title.equals(song.title, ignoreCase = true) && it.song.sharesArtistWith(song) }?.song
+                ?: candidates
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { MusicVideoMatcher.findBestTrackMatch(song, it.map(Recording::song)) }
+        match?.let { recordings.getValue(it.id).add(release) } ?: recordings.put(release.song.id, Recording(release))
+    }
+    val audio = recordings.values.toList()
+    videos.distinctBy { it.song.id }.forEach { release ->
+        val video = release.song.withoutTitleCredits()
+        val candidates = audio.filter { it.wasReleasedWithin(SAME_VIDEO_CYCLE_MILLIS, release.releasedAt) }.map { it.song }
+        val match =
+            MusicVideoMatcher.findBestTrackMatch(video, candidates)
+                ?: candidates.firstOrNull { MusicVideoMatcher.findBestMatch(it, listOf(video)) != null }
+        match?.let { recordings.getValue(it.id).add(release) } ?: recordings.put(release.song.id, Recording(release))
+    }
+    return recordings.values.map {
+        SubscriptionSong(it.release.song, it.release.releasedAt, it.release.releaseId, it.release.trackIndex, it.ids)
+    }
+}
 
 private fun SongItem.withoutTitleCredits(): SongItem = copy(title = title.replace(TITLE_CREDIT, "").ifBlank { title })
+
+private fun SongItem.sharesArtistWith(other: SongItem): Boolean =
+    artists.any { artist -> other.artists.any { it.id == artist.id && it.name == artist.name } }
 
 private fun SongItem.durationMatches(other: SongItem): Boolean {
     val duration = duration ?: return false

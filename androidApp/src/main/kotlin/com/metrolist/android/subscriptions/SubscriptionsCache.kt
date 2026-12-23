@@ -3,6 +3,7 @@ package com.metrolist.android.subscriptions
 import android.content.Context
 import android.util.AtomicFile
 import androidx.core.content.edit
+import com.metrolist.shared.model.isVideoSong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -11,6 +12,8 @@ import timber.log.Timber
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.MessageDigest
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.days
 
 internal class SubscriptionsCache(
     context: Context,
@@ -41,7 +44,8 @@ internal class SubscriptionsCache(
     ) = withContext(Dispatchers.IO) {
         try {
             directory.mkdirs()
-            val bytes = json.encodeToString(artists).encodeToByteArray()
+            val savedSince = Clock.System.now().toEpochMilliseconds() - SAVED_PERIOD
+            val bytes = json.encodeToString(artists.mapValues { (_, artist) -> artist.trimmedTo(savedSince) }).encodeToByteArray()
             val file = file(accountKey)
             val stream = file.startWrite()
             try {
@@ -56,6 +60,19 @@ internal class SubscriptionsCache(
         }
     }
 
+    // Scrolling back years must not make every later start read all of it. Album dates stay, so only the songs load again.
+    private fun ArtistReleases.trimmedTo(savedSince: Long): ArtistReleases {
+        val (saved, dropped) = releases.partition { it.releasedAt >= savedSince || it.song.isVideoSong }
+        if (dropped.isEmpty()) return this
+        val droppedAlbums = dropped.mapTo(mutableSetOf()) { it.releaseId }
+        return copy(
+            releases = saved,
+            loadedAlbums = loadedAlbums - droppedAlbums,
+            loadedSince = maxOf(loadedSince, savedSince),
+            isExhausted = false,
+        )
+    }
+
     // The account key can contain an email address, so it stays out of the file name.
     private fun file(accountKey: String): AtomicFile {
         val digest = MessageDigest.getInstance("SHA-256").digest(accountKey.encodeToByteArray())
@@ -64,5 +81,6 @@ internal class SubscriptionsCache(
 
     private companion object {
         const val HIDE_LISTENED = "hideListened"
+        val SAVED_PERIOD = 90.days.inWholeMilliseconds
     }
 }

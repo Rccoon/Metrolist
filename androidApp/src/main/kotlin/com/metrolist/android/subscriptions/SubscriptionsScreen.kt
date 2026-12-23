@@ -1,8 +1,10 @@
 package com.metrolist.android.subscriptions
 
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -27,13 +29,17 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -51,8 +57,9 @@ import com.metrolist.shared.generated.resources.play
 import com.metrolist.shared.generated.resources.retry
 import com.metrolist.shared.generated.resources.subscriptions
 import com.metrolist.shared.generated.resources.subscriptions_all_listened
+import com.metrolist.shared.generated.resources.subscriptions_listened
 import com.metrolist.shared.generated.resources.subscriptions_load_failed
-import com.metrolist.shared.generated.resources.subscriptions_no_recent_releases
+import com.metrolist.shared.generated.resources.subscriptions_no_releases
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isAvailableOffline
 import com.metrolist.shared.settings.Settings
@@ -60,12 +67,14 @@ import com.metrolist.shared.state.SongLikeState
 import com.metrolist.shared.state.observeDownloadedSongIds
 import com.metrolist.shared.ui.LocalIsTv
 import com.metrolist.shared.ui.components.CollectionSongsLoadingPlaceholder
+import com.metrolist.shared.ui.components.ContainedLoadingIndicator
 import com.metrolist.shared.ui.components.ExpressiveFilterChip
 import com.metrolist.shared.ui.components.PopupContent
 import com.metrolist.shared.ui.components.RefreshIndicator
 import com.metrolist.shared.ui.components.SongListItem
 import com.metrolist.shared.ui.components.isLikedAsState
 import com.metrolist.shared.ui.icons.MetrolistIcons
+import com.metrolist.shared.ui.theme.gridCellShape
 import com.metrolist.shared.ui.tv.tvFocusHighlight
 import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
 import kotlinx.coroutines.channels.BufferOverflow
@@ -73,8 +82,10 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.stringResource
-import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
+
+private const val LOAD_OLDER_THRESHOLD = 20
+private const val LISTENED_TINT = 0.24f
 
 /** Sent when the selected Subscriptions tab is tapped again. */
 object SubscriptionsScrollToTop {
@@ -90,35 +101,45 @@ object SubscriptionsScrollToTop {
 fun SubscriptionsScreen(
     onNavigateToAlbum: (String) -> Unit,
     onNavigateToArtist: (String) -> Unit,
-    viewModel: SubscriptionsViewModel = koinViewModel(),
+    feed: SubscriptionsFeed = koinInject(),
 ) {
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val state by feed.state.collectAsStateWithLifecycle()
     val accountKey = with(Settings.shared) { "${dataSyncId.ifBlank { accountEmail }}|$innerTubeAuthUser" }
-    LifecycleStartEffect(viewModel, accountKey, uiState.artistIds) {
-        viewModel.open(accountKey)
+    LifecycleStartEffect(feed, accountKey, state.artistIds) {
+        feed.open(accountKey)
         onStopOrDispose { }
     }
 
     val context = LocalContext.current
     val loadFailedText = stringResource(Res.string.subscriptions_load_failed)
-    LaunchedEffect(uiState.refreshFailed) {
-        if (uiState.refreshFailed && uiState.hasReleases) Toast.makeText(context, loadFailedText, Toast.LENGTH_SHORT).show()
+    LaunchedEffect(state.refreshFailed) {
+        if (state.refreshFailed && !state.items.isNullOrEmpty()) Toast.makeText(context, loadFailedText, Toast.LENGTH_SHORT).show()
     }
 
     val listState = rememberLazyListState()
     LaunchedEffect(listState) {
         SubscriptionsScrollToTop.events.collect { listState.scrollToItem(0) }
     }
+    val isNearEnd by remember(listState) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            (layout.visibleItemsInfo.lastOrNull()?.index ?: 0) >= layout.totalItemsCount - LOAD_OLDER_THRESHOLD
+        }
+    }
+    val canLoadOlder = state.items != null && state.hasOlder && !state.isRefreshing && !state.isLoadingOlder && !state.loadOlderFailed
+    LaunchedEffect(isNearEnd, canLoadOlder, state.releasedSince) {
+        if (isNearEnd && canLoadOlder) feed.loadOlder()
+    }
 
     if (LocalIsTv.current) {
-        SubscriptionsList(uiState, viewModel, listState, onNavigateToAlbum, onNavigateToArtist)
+        SubscriptionsList(state, feed, listState, onNavigateToAlbum, onNavigateToArtist)
         return
     }
     val pullToRefreshState = rememberPullToRefreshState()
-    val showRefreshIndicator = uiState.isRefreshing && !uiState.isLoading
+    val showRefreshIndicator = state.isRefreshing && !state.items.isNullOrEmpty()
     PullToRefreshBox(
         isRefreshing = showRefreshIndicator,
-        onRefresh = viewModel::refresh,
+        onRefresh = feed::refresh,
         state = pullToRefreshState,
         indicator = {
             RefreshIndicator(
@@ -129,14 +150,14 @@ fun SubscriptionsScreen(
         },
         modifier = Modifier.fillMaxSize(),
     ) {
-        SubscriptionsList(uiState, viewModel, listState, onNavigateToAlbum, onNavigateToArtist)
+        SubscriptionsList(state, feed, listState, onNavigateToAlbum, onNavigateToArtist)
     }
 }
 
 @Composable
 private fun SubscriptionsList(
-    uiState: SubscriptionsUiState,
-    viewModel: SubscriptionsViewModel,
+    state: SubscriptionsState,
+    feed: SubscriptionsFeed,
     listState: LazyListState,
     onNavigateToAlbum: (String) -> Unit,
     onNavigateToArtist: (String) -> Unit,
@@ -145,6 +166,7 @@ private fun SubscriptionsList(
     val currentSong by playerConnection?.currentSong?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(null) }
     val isPlaying by playerConnection?.isPlaying?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(false) }
     val database: MusicDatabase = koinInject()
+    val subscriptionsQueue: SubscriptionsQueue = koinInject()
     val downloadedIds by remember(database) {
         database.observeDownloadedSongIds().map { it.toSet() }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(emptySet())
@@ -162,20 +184,16 @@ private fun SubscriptionsList(
     fun isPlayable(song: SongItem) = network.connected || song.isAvailableOffline(cachedIds)
 
     fun playFrom(song: SongItem?) {
-        val queue = uiState.songs.filter(::isPlayable)
-        if (queue.isEmpty()) return
-        playerConnection?.playQueue(
-            songs = queue,
-            startIndex = if (song == null) 0 else queue.indexOfFirst { it.id == song.id }.coerceAtLeast(0),
-            queueTitle = queueTitle,
-            finite = true,
-            shuffleModeEnabled = false,
-        )
+        val songs = state.visibleItems.map { it.song }.filter(::isPlayable)
+        if (songs.isEmpty() || playerConnection == null) return
+        val startIndex = if (song == null) 0 else songs.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
+        subscriptionsQueue.play(playerConnection, songs, startIndex, queueTitle)
     }
 
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize().focusGroup(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
         contentPadding =
             PaddingValues(
                 start = 8.dp,
@@ -185,37 +203,41 @@ private fun SubscriptionsList(
             ),
     ) {
         when {
-            uiState.isLoading -> {
+            state.items == null || (state.items.isEmpty() && (state.isRefreshing || state.isLoadingOlder)) -> {
                 item(key = "loading") { CollectionSongsLoadingPlaceholder() }
             }
 
-            uiState.artistIds.isEmpty() -> {
+            state.artistIds.isEmpty() -> {
                 item(key = "message") { SubscriptionsMessage(stringResource(Res.string.no_subscribed_channels)) }
             }
 
-            !uiState.hasReleases && uiState.refreshFailed -> {
+            state.items.isEmpty() && (state.refreshFailed || state.loadOlderFailed) -> {
                 item(key = "message") {
-                    SubscriptionsMessage(stringResource(Res.string.subscriptions_load_failed), onRetry = viewModel::refresh)
+                    SubscriptionsMessage(
+                        stringResource(Res.string.subscriptions_load_failed),
+                        onRetry = { if (state.refreshFailed) feed.refresh() else feed.loadOlder() },
+                    )
                 }
             }
 
-            !uiState.hasReleases -> {
-                item(key = "message") { SubscriptionsMessage(stringResource(Res.string.subscriptions_no_recent_releases)) }
+            state.items.isEmpty() -> {
+                item(key = "message") { SubscriptionsMessage(stringResource(Res.string.subscriptions_no_releases)) }
             }
 
             else -> {
                 item(key = "actions") {
                     SubscriptionsActions(
-                        canPlay = playerConnection != null && uiState.songs.any(::isPlayable),
-                        hideListened = uiState.hideListened,
+                        canPlay = playerConnection != null && state.visibleItems.any { isPlayable(it.song) },
+                        hideListened = state.hideListened,
                         onPlay = { playFrom(null) },
-                        onHideListenedChange = viewModel::setHideListened,
+                        onHideListenedChange = feed::setHideListened,
                     )
                 }
-                if (uiState.songs.isEmpty()) {
+                if (state.visibleItems.isEmpty() && !state.hasOlder) {
                     item(key = "message") { SubscriptionsMessage(stringResource(Res.string.subscriptions_all_listened)) }
                 }
-                items(uiState.songs, key = { it.id }, contentType = { "song" }) { song ->
+                items(state.visibleItems, key = { it.song.id }, contentType = { "song" }) { item ->
+                    val song = item.song
                     SwipeGestureHandler(
                         onSwipeLeft = { playerConnection?.addToQueue(song) },
                         onSwipeRight = { playerConnection?.addToQueue(song, playNext = true) },
@@ -223,6 +245,7 @@ private fun SubscriptionsList(
                     ) {
                         SongListItem(
                             song = song,
+                            modifier = if (item.isListened) Modifier.listenedHighlight() else Modifier,
                             onClick = { playFrom(song) },
                             onShowMenu = { menuSong = song },
                             isCurrent = currentSong?.id == song.id,
@@ -232,6 +255,15 @@ private fun SubscriptionsList(
                             showThumbnail = true,
                             enabled = !song.isUnavailable && isPlayable(song),
                         )
+                    }
+                }
+                if (state.loadOlderFailed) {
+                    item(key = "older") {
+                        SubscriptionsMessage(stringResource(Res.string.subscriptions_load_failed), onRetry = { feed.loadOlder() })
+                    }
+                } else if (state.hasOlder) {
+                    item(key = "older") {
+                        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { ContainedLoadingIndicator() }
                     }
                 }
             }
@@ -251,6 +283,18 @@ private fun SubscriptionsList(
             onGoToArtist = onNavigateToArtist,
         )
     }
+}
+
+/**
+ * Tints the row with the theme's third accent, because the current song already uses the primary one.
+ * Artwork themes can give containers the same brightness in both modes, which would hide the row's text.
+ */
+@Composable
+private fun Modifier.listenedHighlight(): Modifier {
+    val listened = stringResource(Res.string.subscriptions_listened)
+    return semantics { stateDescription = listened }
+        .clip(gridCellShape())
+        .background(MaterialTheme.colorScheme.tertiary.copy(alpha = LISTENED_TINT))
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
