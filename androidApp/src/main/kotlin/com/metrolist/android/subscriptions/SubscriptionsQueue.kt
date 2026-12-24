@@ -27,6 +27,8 @@ internal data class SubscriptionsQueueMarker(
     val title: String,
     val accountKey: String,
     val hideListened: Boolean,
+    // The last song that came from the feed. Songs that the user queues must not change where the feed continues.
+    val position: FeedPosition,
 )
 
 internal fun subscriptionsAccountKey(): String = with(Settings.shared) { "${dataSyncId.ifBlank { accountEmail }}|$innerTubeAuthUser" }
@@ -41,12 +43,14 @@ class SubscriptionsQueue internal constructor(
 
     fun play(
         connection: PlayerConnection,
-        songs: List<SongItem>,
+        items: List<SubscriptionItem>,
         startIndex: Int,
         title: String,
     ) {
+        val songs = items.map { it.song }
         val start = songs.getOrNull(startIndex) ?: return
-        val marker = SubscriptionsQueueMarker(title, subscriptionsAccountKey(), feed.state.value.hideListened)
+        val marker =
+            SubscriptionsQueueMarker(title, subscriptionsAccountKey(), feed.state.value.hideListened, items.last().position)
         connection.playQueue(songs, startIndex, queueTitle = title, finite = true, shuffleModeEnabled = false)
         cache.queue = marker
         follow(connection, marker, songs.mapTo(mutableSetOf()) { it.id }) {
@@ -97,6 +101,7 @@ class SubscriptionsQueue internal constructor(
         marker: SubscriptionsQueueMarker,
         queuedIds: MutableSet<String>,
     ) {
+        var position = marker.position
         val upcoming =
             combine(connection.queueState, connection.queueTitle) { queue, queueTitle ->
                 if (queueTitle != marker.title) {
@@ -113,16 +118,18 @@ class SubscriptionsQueue internal constructor(
             connection.queueState.value.entries
                 .filter { it.isFromFeed() }
                 .forEach { queuedIds += it.song.ids() }
-            val older = feed.songsAfter(marker.accountKey, queuedIds, marker.hideListened) ?: return
+            val older = feed.songsAfter(marker.accountKey, position, queuedIds, marker.hideListened) ?: return
             // The user can start another queue while older releases load.
             if (upcoming.first() == null) return
-            if (older.isNotEmpty()) {
-                connection.addToQueue(older)
-                queuedIds += older.map { it.id }
-            }
-            // Without new songs, because loading failed or the player refused them, try again after the next song.
+            if (older.isNotEmpty()) connection.addToQueue(older.map { it.song })
             val hasGrown = older.isNotEmpty() && withTimeoutOrNull(10.seconds) { upcoming.first { it == null || it > remaining } } != null
-            if (!hasGrown) upcoming.first { it != remaining }
+            if (hasGrown) {
+                position = older.last().position
+                cache.queue = marker.copy(position = position)
+            } else {
+                // Loading failed or the player refused the songs, so try again after the next song.
+                upcoming.first { it != remaining }
+            }
         }
     }
 

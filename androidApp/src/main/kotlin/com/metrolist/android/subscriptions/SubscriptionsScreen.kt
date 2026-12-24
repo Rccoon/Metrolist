@@ -188,10 +188,10 @@ private fun SubscriptionsList(
     fun isPlayable(song: SongItem) = network.connected || song.isAvailableOffline(cachedIds)
 
     fun playFrom(song: SongItem?) {
-        val songs = state.visibleItems.map { it.song }.filter(::isPlayable)
-        if (songs.isEmpty() || playerConnection == null) return
-        val startIndex = if (song == null) 0 else songs.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
-        subscriptionsQueue.play(playerConnection, songs, startIndex, queueTitle)
+        val items = state.visibleItems.filter { isPlayable(it.song) }
+        if (items.isEmpty() || playerConnection == null) return
+        val startIndex = if (song == null) 0 else items.indexOfFirst { it.song.id == song.id }.coerceAtLeast(0)
+        subscriptionsQueue.play(playerConnection, items, startIndex, queueTitle)
     }
 
     LazyColumn(

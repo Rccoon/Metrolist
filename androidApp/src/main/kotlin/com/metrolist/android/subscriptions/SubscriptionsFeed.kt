@@ -53,6 +53,7 @@ data class SubscriptionItem(
     val song: SongItem,
     val isListened: Boolean,
     internal val recordingIds: Set<String>,
+    internal val position: FeedPosition,
 )
 
 data class SubscriptionsState(
@@ -125,6 +126,7 @@ class SubscriptionsFeed internal constructor(
                                     id in playedIds || audioVersions[id] in playedIds
                                 },
                                 it.recordingIds,
+                                it.position,
                             )
                         },
                 artistIds = artistIds,
@@ -190,11 +192,12 @@ class SubscriptionsFeed internal constructor(
                 try {
                     // Both jobs replace artists, so they must not run at the same time.
                     olderJob?.join()
-                    failed = !refreshArtists(key, force)
+                    failed = refreshArtists(key, force) == false
                     // An artist can be subscribed to after the list was read.
                     while (refreshAgain) {
                         refreshAgain = false
-                        if (!refreshArtists(key, force = false)) break
+                        refreshArtists(key, force = false)?.let { failed = !it }
+                        if (failed) break
                     }
                 } finally {
                     // Saved releases stay useful, so only a requested refresh reports a failure over them.
@@ -225,40 +228,38 @@ class SubscriptionsFeed internal constructor(
     }
 
     /**
-     * Returns the songs after the last one in [queuedIds], going further back in time when needed.
+     * Returns the songs after [position] that are not in [queuedIds], going further back in time when needed.
      * The list is empty when loading failed, and null at the end of the feed or when the account changed.
      */
     internal suspend fun songsAfter(
         accountKey: String,
+        position: FeedPosition,
         queuedIds: Set<String>,
         skipListened: Boolean,
-    ): List<SongItem>? {
+    ): List<SubscriptionItem>? {
         while (true) {
             refreshJob?.join()
             olderJob?.join()
             val current = state.first { it.items != null && it.releasedSince == loadState.value.releasedSince }
             if (this.accountKey != accountKey) return null
-            val items = current.items.orEmpty()
-            // A queued video can move to its older audio version, so only the listed songs mark the position.
-            val lastQueued = items.indexOfLast { it.song.id in queuedIds }
-            if (lastQueued >= 0) {
-                val songs =
-                    items
-                        .drop(lastQueued + 1)
-                        .filterNot { (skipListened && it.isListened) || it.recordingIds.any(queuedIds::contains) }
-                        .map { it.song }
-                if (songs.isNotEmpty()) return songs
-            }
+            val songs =
+                current.items.orEmpty().filter { item ->
+                    item.position > position && !(skipListened && item.isListened) && item.recordingIds.none(queuedIds::contains)
+                }
+            if (songs.isNotEmpty()) return songs
+            // Without any artists, nothing could be loaded yet.
+            if (loadState.value.artists.isNullOrEmpty()) return emptyList()
             if (!current.hasOlder) return null
             loadOlder()?.join()
             if (loadState.value.loadOlderFailed) return emptyList()
         }
     }
 
+    /** Returns whether anything loaded, or null when every artist is up to date. */
     private suspend fun refreshArtists(
         key: String,
         force: Boolean,
-    ): Boolean {
+    ): Boolean? {
         val releases = (loadState.value.artists ?: cache.read(key)).toMutableMap()
         loadState.update { it.copy(artists = releases.toMap()) }
         if (!PlaybackNetworkStateStore.current.connected) {
@@ -289,7 +290,7 @@ class SubscriptionsFeed internal constructor(
         } finally {
             if (succeeded) withContext(NonCancellable) { cache.write(key, releases) }
         }
-        return attempted.isEmpty() || succeeded
+        return if (attempted.isEmpty()) null else succeeded
     }
 
     private suspend fun loadOlderArtists(key: String): Boolean {
@@ -308,13 +309,19 @@ class SubscriptionsFeed internal constructor(
             if (due.isNotEmpty()) {
                 if (!PlaybackNetworkStateStore.current.connected) return false
                 var succeeded = false
+                var wasInterrupted = false
                 due.loadInParallel { artist ->
                     val loaded =
                         load { repository.loadOlder(artist, releases.getValue(artist.id), releasedSince) } ?: return@loadInParallel
                     releases[artist.id] = loaded.artist
                     if (loaded.succeeded) succeeded = true
+                    if (loaded.wasInterrupted) wasInterrupted = true
                 }
-                if (!succeeded) return false
+                if (!succeeded || wasInterrupted) {
+                    // Showing this step now would put the missing releases behind the listener. The next try loads only those.
+                    loadState.update { it.copy(artists = releases.toMap()) }
+                    return false
+                }
             }
             // Publishing once per step keeps the list in order while artists finish at different times.
             loadState.update { it.copy(artists = releases.toMap(), releasedSince = releasedSince) }

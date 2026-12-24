@@ -30,6 +30,18 @@ internal data class Release(
     val trackIndex: Int = 0,
 )
 
+/** A place in the feed. It sorts like the feed, so later places are older. */
+@Serializable
+data class FeedPosition(
+    val releasedAt: Long,
+    val releaseId: String,
+    val trackIndex: Int,
+) : Comparable<FeedPosition> {
+    override fun compareTo(other: FeedPosition): Int = compareValuesBy(this, other, { -it.releasedAt }, { it.releaseId }, { it.trackIndex })
+}
+
+internal val Release.position get() = FeedPosition(releasedAt, releaseId, trackIndex)
+
 @Serializable
 internal data class AlbumReference(
     val id: String,
@@ -65,9 +77,7 @@ internal data class ArtistReleases(
 
 internal data class SubscriptionSong(
     val song: SongItem,
-    val releasedAt: Long,
-    val releaseId: String,
-    val trackIndex: Int,
+    val position: FeedPosition,
     // Every upload of the recording, so playing a hidden duplicate also marks this one as listened.
     val recordingIds: Set<String>,
 )
@@ -92,11 +102,9 @@ internal class ReleaseMerger {
                 songs[song.song.id] = shared?.copy(recordingIds = shared.recordingIds + song.recordingIds) ?: song
             }
         }
-        return songs.values.filter { it.releasedAt >= releasedSince }.sortedWith(NewestFirst)
+        return songs.values.filter { it.position.releasedAt >= releasedSince }.sortedBy { it.position }
     }
 }
-
-private val NewestFirst = compareByDescending<SubscriptionSong> { it.releasedAt }.thenBy { it.releaseId }.thenBy { it.trackIndex }
 
 private class Recording(
     val release: Release,
@@ -120,7 +128,7 @@ private class Recording(
 internal fun mergeArtistReleases(releases: List<Release>): List<SubscriptionSong> {
     val (videos, tracks) =
         releases
-            .sortedWith(compareByDescending<Release> { it.releasedAt }.thenBy { it.releaseId }.thenBy { it.trackIndex })
+            .sortedBy { it.position }
             .partition { it.song.isVideoSong }
     val recordings = LinkedHashMap<String, Recording>()
 
@@ -153,9 +161,7 @@ internal fun mergeArtistReleases(releases: List<Release>): List<SubscriptionSong
                 ?: candidates.firstOrNull { MusicVideoMatcher.findBestMatch(it, listOf(video)) != null }
         match?.let { recordings.getValue(it.id).add(release) } ?: recordings.put(release.song.id, Recording(release))
     }
-    return recordings.values.map {
-        SubscriptionSong(it.release.song, it.release.releasedAt, it.release.releaseId, it.release.trackIndex, it.ids)
-    }
+    return recordings.values.map { SubscriptionSong(it.release.song, it.release.position, it.ids) }
 }
 
 private fun SongItem.withoutTitleCredits(): SongItem = copy(title = title.replace(TITLE_CREDIT, "").ifBlank { title })

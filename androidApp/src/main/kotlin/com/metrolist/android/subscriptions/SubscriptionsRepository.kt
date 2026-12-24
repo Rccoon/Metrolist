@@ -42,22 +42,29 @@ import timber.log.Timber
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 
 private const val LOG_TAG = "Subscriptions"
 private const val PARALLEL_REQUESTS = 10
-private const val ALBUM_REJECTIONS_BEFORE_SKIPPING = 2
 
 // An album can be listed with its early singles before all of its songs are out.
 private val ALBUM_RECHECK_PERIOD = 90.days.inWholeMilliseconds
 
+private val REJECTION_PERIOD = 30.seconds
+
 // Sorts albums without a usable date behind everything else. They stay hidden until a refresh checks them again.
 private const val UNDATED = Long.MIN_VALUE
 
-/** [succeeded] is false when every request failed, so nothing is known about the requested period. */
+/**
+ * [succeeded] is false when every request failed, so nothing is known about the requested period.
+ * [wasInterrupted] is true when the connection was lost, so releases can be missing.
+ */
 internal data class ArtistLoad(
     val artist: ArtistReleases,
     val succeeded: Boolean,
+    val wasInterrupted: Boolean,
 )
 
 internal class SubscriptionsRepository(
@@ -66,7 +73,7 @@ internal class SubscriptionsRepository(
     private val feeds: ReleaseFeedClient,
 ) {
     private val requests = Semaphore(PARALLEL_REQUESTS)
-    private val albumRejections = ConcurrentHashMap<String, Int>()
+    private val rejections = ConcurrentHashMap<String, TimeSource.Monotonic.ValueTimeMark>()
 
     val artists: Flow<List<SubscribedArtist>> =
         database
@@ -165,12 +172,13 @@ internal class SubscriptionsRepository(
                     releases = releases.toList(),
                     albumDates = albumDates.toMap(),
                     loadedAlbums = loadedAlbums.toSet(),
-                    loadedSince = if (succeeded) minOf(previous.loadedSince, releasedSince) else previous.loadedSince,
+                    loadedSince = if (succeeded && !wasInterrupted) minOf(previous.loadedSince, releasedSince) else previous.loadedSince,
                     isExhausted =
                         artist.shelves.all { it.isComplete } &&
                             albums.all { it.id in loadedAlbums || albumDates[it.id] == UNDATED },
                 ),
                 succeeded,
+                wasInterrupted,
             )
         }
 
@@ -211,10 +219,15 @@ internal class SubscriptionsRepository(
             if (isComplete || browseId == null) return this
             val all =
                 attempt {
-                    // The repository reports a failed request as an empty list.
-                    GlobalYouTubeRepository.instance
-                        .getBrowseItems(browseId, params)
-                        .also { check(it.isNotEmpty()) { "The full release list is unavailable" } }
+                    giveUpWhenRejected(
+                        browseId + params,
+                        {
+                            // The repository reports a failed request as an empty list.
+                            GlobalYouTubeRepository.instance
+                                .getBrowseItems(browseId, params)
+                                .also { check(it.isNotEmpty()) { "The full release list is unavailable" } }
+                        },
+                    ) { emptyList() }
                 } ?: return this
             return copy(albums = (albums + all.albumReferences(artist.name)).distinctBy { it.id }, isComplete = true)
                 .withPlaylistIds { browseRaw(browseId, params) }
@@ -243,19 +256,25 @@ internal class SubscriptionsRepository(
                 map { album -> async { if (album.id in loadedAlbums) true else attempt { loadAlbumOrGiveUp(album) } } }.awaitAll()
             }
 
-        // An album that YouTube keeps rejecting must not block everything that is older.
         private suspend fun loadAlbumOrGiveUp(album: AlbumReference): Boolean =
-            try {
-                loadAlbum(album)
-            } catch (error: Exception) {
-                if (error is CancellationException || error.isConnectionFailure() ||
-                    albumRejections.merge(album.id, 1, Int::plus) != ALBUM_REJECTIONS_BEFORE_SKIPPING
-                ) {
-                    throw error
-                }
-                albumRejections -= album.id
+            giveUpWhenRejected(album.id, { loadAlbum(album) }) {
                 albumDates[album.id] = UNDATED
                 false
+            }
+
+        // Something that YouTube keeps rejecting must not block everything that is older. A short server problem passes in time.
+        private suspend fun <T> giveUpWhenRejected(
+            id: String,
+            load: suspend () -> T,
+            giveUp: () -> T,
+        ): T =
+            try {
+                load().also { rejections -= id }
+            } catch (error: Exception) {
+                if (error is CancellationException || error.isConnectionFailure()) throw error
+                val firstRejection = rejections.putIfAbsent(id, TimeSource.Monotonic.markNow())
+                if (firstRejection == null || firstRejection.elapsedNow() < REJECTION_PERIOD) throw error
+                giveUp()
             }
 
         /** Returns false for an album that is older than [releasedSince], whose songs are not loaded yet. */
