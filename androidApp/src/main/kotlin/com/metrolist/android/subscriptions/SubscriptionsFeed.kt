@@ -92,6 +92,7 @@ class SubscriptionsFeed internal constructor(
     private val loadState = MutableStateFlow(LoadState())
     private val hideListened = MutableStateFlow(cache.hideListened)
     private val audioVersions = MutableStateFlow(cache.audioVersions())
+    private val skippedIds = MutableStateFlow(cache.skippedIds())
     private val merger = ReleaseMerger()
     private var accountKey: String? = null
     private var refreshJob: Job? = null
@@ -106,10 +107,14 @@ class SubscriptionsFeed internal constructor(
                 Triple(load, artistIds, subscribed?.let { merger.merge(it, load.releasedSince) })
             }
 
+    // A skipped song is too short to enter the history, but the user has still dealt with it.
+    private val listenedIds =
+        combine(database.collectionPlayCounts().map { it.keys }.distinctUntilChanged(), skippedIds) { played, skipped -> played + skipped }
+
     val state: StateFlow<SubscriptionsState> =
         combine(
             mergedReleases,
-            database.collectionPlayCounts().map { it.keys }.distinctUntilChanged(),
+            listenedIds,
             hideListened,
             audioVersions,
             BlockedContent.version,
@@ -158,6 +163,12 @@ class SubscriptionsFeed internal constructor(
         if (audioVersions.value[videoId] == audioId) return
         cache.addAudioVersion(videoId, audioId)
         audioVersions.update { it + (videoId to audioId) }
+    }
+
+    internal fun markSkipped(ids: List<String>) {
+        if (skippedIds.value.containsAll(ids)) return
+        cache.addSkipped(ids)
+        skippedIds.update { it + ids }
     }
 
     /** Called once the failure has been shown, so that it is not shown again when the screen reopens. */

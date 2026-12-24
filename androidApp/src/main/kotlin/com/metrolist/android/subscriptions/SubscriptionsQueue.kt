@@ -82,9 +82,18 @@ class SubscriptionsQueue internal constructor(
                 if (withTimeoutOrNull(30.seconds) { awaitQueue() } != null) {
                     val audioVersions =
                         launch {
+                            var previous: SongItem? = null
                             connection.currentSong.collect { song ->
                                 val videoId = song?.originalQueueItemId
                                 if (videoId != null && videoId != song.id) feed.addAudioVersion(videoId, song.id)
+                                // The audio version of a video keeps the same queue item, so it is not a skip.
+                                val outgoing = previous
+                                if (outgoing != null && song != null && outgoing.ids().none(song.ids()::contains) &&
+                                    outgoing.isFromFeed() && connection.queueTitle.value == marker.title
+                                ) {
+                                    feed.markSkipped(outgoing.ids())
+                                }
+                                previous = song
                             }
                         }
                     extend(connection, marker, queuedIds)
@@ -133,7 +142,9 @@ class SubscriptionsQueue internal constructor(
         }
     }
 
-    private fun MusicQueueEntry.isFromFeed() = !song.queueSourceTitle.isRecommendationGeneratedQueueSource()
+    private fun MusicQueueEntry.isFromFeed() = song.isFromFeed()
+
+    private fun SongItem.isFromFeed() = !queueSourceTitle.isRecommendationGeneratedQueueSource()
 
     private fun SongItem.ids(): List<String> = listOfNotNull(id, originalQueueItemId)
 }

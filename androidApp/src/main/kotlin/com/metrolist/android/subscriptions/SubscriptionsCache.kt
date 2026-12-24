@@ -21,6 +21,7 @@ internal class SubscriptionsCache(
     private val directory = File(context.cacheDir, "subscriptions")
     private val preferences = context.getSharedPreferences("subscriptions", Context.MODE_PRIVATE)
     private val audioVersions = context.getSharedPreferences("subscriptions_audio_versions", Context.MODE_PRIVATE)
+    private val skipped = context.getSharedPreferences("subscriptions_skipped", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
 
     var hideListened: Boolean
@@ -39,6 +40,10 @@ internal class SubscriptionsCache(
         videoId: String,
         audioId: String,
     ) = audioVersions.edit { putString(videoId, audioId) }
+
+    fun skippedIds(): Set<String> = skipped.all.keys
+
+    fun addSkipped(ids: Collection<String>) = skipped.edit { ids.forEach { putBoolean(it, true) } }
 
     suspend fun read(accountKey: String): Map<String, ArtistReleases> =
         withContext(Dispatchers.IO) {
