@@ -59,6 +59,7 @@ xcuserdata/
 swiftly-x86_64.tar.gz
 
 # Secrets
+.env
 secrets.properties
 chucker-export-*
 
