@@ -87,7 +87,6 @@ import org.koin.compose.koinInject
 private const val LOAD_OLDER_THRESHOLD = 20
 private const val LISTENED_TINT = 0.24f
 
-/** Sent when the selected Subscriptions tab is tapped again. */
 object SubscriptionsScrollToTop {
     internal val events = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -242,7 +241,6 @@ private fun SubscriptionsList(
                 }
                 items(state.visibleItems, key = { it.song.id }, contentType = { "song" }) { item ->
                     val song = item.song
-                    // Music videos can play as their audio version, which has another ID.
                     val isCurrent = currentSong?.id == song.id || currentSong?.originalQueueItemId == song.id
                     SwipeGestureHandler(
                         onSwipeLeft = { playerConnection?.addToQueue(song) },
@@ -291,10 +289,6 @@ private fun SubscriptionsList(
     }
 }
 
-/**
- * Tints the row with the theme's third accent, because the current song already uses the primary one.
- * Artwork themes can give containers the same brightness in both modes, which would hide the row's text.
- */
 @Composable
 private fun Modifier.listenedHighlight(): Modifier {
     val listened = stringResource(Res.string.subscriptions_listened)

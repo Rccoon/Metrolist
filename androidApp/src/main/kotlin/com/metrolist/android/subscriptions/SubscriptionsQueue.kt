@@ -27,13 +27,11 @@ internal data class SubscriptionsQueueMarker(
     val title: String,
     val accountKey: String,
     val hideListened: Boolean,
-    // The last song that came from the feed. Songs that the user queues must not change where the feed continues.
     val position: FeedPosition,
 )
 
 internal fun subscriptionsAccountKey(): String = with(Settings.shared) { "${dataSyncId.ifBlank { accountEmail }}|$innerTubeAuthUser" }
 
-/** Plays the feed and adds older releases before the queue runs out, even while the Subscriptions screen is closed. */
 class SubscriptionsQueue internal constructor(
     private val feed: SubscriptionsFeed,
     private val cache: SubscriptionsCache,
@@ -60,7 +58,6 @@ class SubscriptionsQueue internal constructor(
         }
     }
 
-    /** Continues a feed queue that the player restored after Android closed the app. */
     fun resume(connection: PlayerConnection) {
         val marker = cache.queue ?: return
         if (followJob?.isActive == true) return
@@ -95,7 +92,6 @@ class SubscriptionsQueue internal constructor(
             }
     }
 
-    /** Returns at the end of the feed, or when another queue replaces this one. */
     private suspend fun extend(
         connection: PlayerConnection,
         marker: SubscriptionsQueueMarker,
@@ -112,14 +108,12 @@ class SubscriptionsQueue internal constructor(
             }.distinctUntilChanged()
         while (true) {
             val remaining = upcoming.first { it == null || it < UPCOMING_SONGS } ?: return
-            // The host decides what plays, so a guest cannot add songs.
             if (AndroidListenTogetherManager.isGuestPlaybackLocked || subscriptionsAccountKey() != marker.accountKey) return
             feed.open(marker.accountKey)
             connection.queueState.value.entries
                 .filter { it.isFromFeed() }
                 .forEach { queuedIds += it.song.ids() }
             val older = feed.songsAfter(marker.accountKey, position, queuedIds, marker.hideListened) ?: return
-            // The user can start another queue while older releases load.
             if (upcoming.first() == null) return
             if (older.isNotEmpty()) connection.addToQueue(older.map { it.song })
             val hasGrown = older.isNotEmpty() && withTimeoutOrNull(10.seconds) { upcoming.first { it == null || it > remaining } } != null
@@ -127,7 +121,6 @@ class SubscriptionsQueue internal constructor(
                 position = older.last().position
                 cache.queue = marker.copy(position = position)
             } else {
-                // Loading failed or the player refused the songs, so try again after the next song.
                 upcoming.first { it != remaining }
             }
         }

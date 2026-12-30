@@ -46,7 +46,6 @@ private val INITIAL_PERIOD = 30.days
 private val REFRESH_INTERVAL = 6.hours
 private val INCOMPLETE_REFRESH_INTERVAL = 30.minutes
 
-// Older than any recording on YouTube Music.
 private val EARLIEST_RELEASE = Instant.parse("1850-01-01T00:00:00Z").toEpochMilliseconds()
 
 data class SubscriptionItem(
@@ -57,7 +56,6 @@ data class SubscriptionItem(
 )
 
 data class SubscriptionsState(
-    // Null until the account's saved releases are read.
     val items: List<SubscriptionItem>? = null,
     val artistIds: Set<String> = emptySet(),
     val hideListened: Boolean = false,
@@ -66,7 +64,6 @@ data class SubscriptionsState(
     val isLoadingOlder: Boolean = false,
     val loadOlderFailed: Boolean = false,
     val hasOlder: Boolean = false,
-    // Changes with every step back, including steps that add nothing visible.
     val releasedSince: Long = 0L,
 ) {
     val visibleItems: List<SubscriptionItem> =
@@ -82,7 +79,6 @@ private data class LoadState(
     val loadOlderFailed: Boolean = false,
 )
 
-/** Releases of subscribed artists, newest first. It outlives the screen so that playback can continue into older releases. */
 class SubscriptionsFeed internal constructor(
     private val repository: SubscriptionsRepository,
     private val cache: SubscriptionsCache,
@@ -150,7 +146,6 @@ class SubscriptionsFeed internal constructor(
         hideListened.value = hide
     }
 
-    /** The player can replace a music video with its audio version, and then only that version appears in the history. */
     internal fun addAudioVersion(
         videoId: String,
         audioId: String,
@@ -160,12 +155,10 @@ class SubscriptionsFeed internal constructor(
         audioVersions.update { it + (videoId to audioId) }
     }
 
-    /** Called once the failure has been shown, so that it is not shown again when the screen reopens. */
     fun clearRefreshFailure() {
         loadState.update { it.copy(refreshFailed = false) }
     }
 
-    /** Shows the account's saved releases and loads artists that are new or out of date. */
     fun open(accountKey: String) {
         if (this.accountKey != accountKey) {
             refreshJob?.cancel()
@@ -190,17 +183,14 @@ class SubscriptionsFeed internal constructor(
             scope.launch(Dispatchers.Main.immediate) {
                 var failed = false
                 try {
-                    // Both jobs replace artists, so they must not run at the same time.
                     olderJob?.join()
                     failed = refreshArtists(key, force) == false
-                    // An artist can be subscribed to after the list was read.
                     while (refreshAgain) {
                         refreshAgain = false
                         refreshArtists(key, force = false)?.let { failed = !it }
                         if (failed) break
                     }
                 } finally {
-                    // Saved releases stay useful, so only a requested refresh reports a failure over them.
                     if (accountKey == key) {
                         loadState.update {
                             it.copy(isRefreshing = false, refreshFailed = failed && (force || it.artists.isNullOrEmpty()))
@@ -210,7 +200,6 @@ class SubscriptionsFeed internal constructor(
             }
     }
 
-    /** Goes further back in time until more releases are found. */
     fun loadOlder(): Job? {
         val key = accountKey ?: return null
         olderJob?.takeIf { it.isActive }?.let { return it }
@@ -227,10 +216,6 @@ class SubscriptionsFeed internal constructor(
             }.also { olderJob = it }
     }
 
-    /**
-     * Returns the songs after [position] that are not in [queuedIds], going further back in time when needed.
-     * The list is empty when loading failed, and null at the end of the feed or when the account changed.
-     */
     internal suspend fun songsAfter(
         accountKey: String,
         position: FeedPosition,
@@ -247,7 +232,6 @@ class SubscriptionsFeed internal constructor(
                     item.position > position && !(skipListened && item.isListened) && item.recordingIds.none(queuedIds::contains)
                 }
             if (songs.isNotEmpty()) return songs
-            // Without any artists, nothing could be loaded yet.
             if (loadState.value.artists.isNullOrEmpty()) return emptyList()
             if (!current.hasOlder) return null
             loadOlder()?.join()
@@ -255,7 +239,6 @@ class SubscriptionsFeed internal constructor(
         }
     }
 
-    /** Returns whether anything loaded, or null when every artist is up to date. */
     private suspend fun refreshArtists(
         key: String,
         force: Boolean,
@@ -263,7 +246,6 @@ class SubscriptionsFeed internal constructor(
         val releases = (loadState.value.artists ?: cache.read(key)).toMutableMap()
         loadState.update { it.copy(artists = releases.toMap()) }
         if (!PlaybackNetworkStateStore.current.connected) {
-            // The pull indicator needs to see the refreshing state before it can close.
             if (force) delay(300.milliseconds)
             return false
         }
@@ -271,7 +253,6 @@ class SubscriptionsFeed internal constructor(
         val attempted = mutableSetOf<String>()
         var succeeded = false
         try {
-            // Library sync can add subscriptions while earlier artists load.
             while (true) {
                 val artists = repository.artists.first()
                 val due = artists.filter { it.id !in attempted && (force || releases[it.id].needsRefresh(releasedSince)) }
@@ -318,12 +299,10 @@ class SubscriptionsFeed internal constructor(
                     if (loaded.wasInterrupted) wasInterrupted = true
                 }
                 if (!succeeded || wasInterrupted) {
-                    // Showing this step now would put the missing releases behind the listener. The next try loads only those.
                     loadState.update { it.copy(artists = releases.toMap()) }
                     return false
                 }
             }
-            // Publishing once per step keeps the list in order while artists finish at different times.
             loadState.update { it.copy(artists = releases.toMap(), releasedSince = releasedSince) }
             val found =
                 releases.values.sumOf { artist ->
@@ -343,7 +322,6 @@ class SubscriptionsFeed internal constructor(
         try {
             block()
         } catch (error: Exception) {
-            // YouTubeRepository also cancels requests when its session changes, which must not stop the other artists.
             if (error is CancellationException) currentCoroutineContext().ensureActive()
             Timber.tag("Subscriptions").w("Artist releases failed type=%s", error::class.simpleName)
             null

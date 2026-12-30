@@ -18,19 +18,15 @@ internal data class ReleaseFeedEntry(
     val isShort: Boolean = false,
 )
 
-// Labels write this line in English for every auto-generated track description.
 private val RELEASED_ON = Regex("""^Released on: (\d{4}-\d{2}-\d{2})\s*$""", RegexOption.MULTILINE)
 
-// Time zones can put the release day one day after the upload.
 private val SAME_DAY_TOLERANCE = 2.days
 
-/** Reads YouTube's public feeds, which carry the exact dates that YouTube Music pages omit. */
 internal class ReleaseFeedClient(
     private val httpClient: HttpClient,
 ) {
     suspend fun channel(channelId: String): List<ReleaseFeedEntry> = checkNotNull(fetch("channel_id", channelId)) { "Missing channel feed" }
 
-    /** Returns null when YouTube has no feed for the playlist. */
     suspend fun playlist(playlistId: String): List<ReleaseFeedEntry>? = fetch("playlist_id", playlistId)
 
     private suspend fun fetch(
@@ -103,7 +99,6 @@ internal fun parseReleaseFeed(xml: String): List<ReleaseFeedEntry> {
     return entries
 }
 
-// Labels upload old catalogs years later and new albums days early, so a different release day wins over the upload time.
 private fun releaseDate(
     published: Instant,
     releasedOn: Instant?,

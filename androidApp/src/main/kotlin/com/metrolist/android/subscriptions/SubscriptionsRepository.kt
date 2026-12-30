@@ -49,18 +49,12 @@ import kotlin.time.TimeSource
 private const val LOG_TAG = "Subscriptions"
 private const val PARALLEL_REQUESTS = 10
 
-// An album can be listed with its early singles before all of its songs are out.
 private val ALBUM_RECHECK_PERIOD = 90.days.inWholeMilliseconds
 
 private val REJECTION_PERIOD = 30.seconds
 
-// Sorts albums without a usable date behind everything else. They stay hidden until a refresh checks them again.
 private const val UNDATED = Long.MIN_VALUE
 
-/**
- * [succeeded] is false when every request failed, so nothing is known about the requested period.
- * [wasInterrupted] is true when the connection was lost, so releases can be missing.
- */
 internal data class ArtistLoad(
     val artist: ArtistReleases,
     val succeeded: Boolean,
@@ -86,7 +80,6 @@ internal class SubscriptionsRepository(
                     .map { SubscribedArtist(it.id, it.name) }
             }.distinctUntilChanged()
 
-    /** Reloads the artist page, then loads what is missing since [releasedSince]. */
     suspend fun refresh(
         artist: SubscribedArtist,
         previous: ArtistReleases?,
@@ -97,7 +90,6 @@ internal class SubscriptionsRepository(
             ReleaseLoader(artist, previous ?: ArtistReleases(), releasedSince).refresh(now)
         }
 
-    /** Loads older albums and singles, back to [releasedSince]. */
     suspend fun loadOlder(
         artist: SubscribedArtist,
         previous: ArtistReleases,
@@ -107,7 +99,6 @@ internal class SubscriptionsRepository(
             ReleaseLoader(artist, previous, releasedSince).loadOlder()
         }
 
-    /** Its requests overlap, so it must run on a dispatcher that executes one coroutine at a time. */
     private inner class ReleaseLoader(
         private val artist: SubscribedArtist,
         private val previous: ArtistReleases,
@@ -145,14 +136,12 @@ internal class SubscriptionsRepository(
                     shelves = shelves,
                     officialChannelId = officialChannelId,
                     checkedUploads = checkedUploads,
-                    // A lost connection is not an answer, so the artist loads again as soon as the screen or the connection returns.
                     fetchedAt = if (wasInterrupted) 0L else now,
                     complete = failures == 0 && missingFeeds == 0 && page.sectionBrowseIds.isNotEmpty(),
                 ),
             )
         }
 
-        // Offline and after a failed request, the repository returns a page of locally stored songs instead of an error.
         private suspend fun loadPage(): ArtistPageResult {
             val page = GlobalYouTubeRepository.instance.getArtist(artist.id)
             check(PlaybackNetworkStateStore.current.connected) { "The connection was lost" }
@@ -161,7 +150,6 @@ internal class SubscriptionsRepository(
             return page
         }
 
-        // Previews can leave out releases from between the ones they show, so going back in time starts from the full lists.
         suspend fun loadOlder(): ArtistLoad = result(previous.copy(shelves = previous.shelves.map { it.completed().load() }))
 
         private fun result(artist: ArtistReleases): ArtistLoad {
@@ -214,7 +202,6 @@ internal class SubscriptionsRepository(
             return if (reachedEnd && !isComplete) completed().also { loadAlbums(it.albums) } else this
         }
 
-        /** Replaces the page's preview with the full list, or keeps the preview when the request fails. */
         private suspend fun AlbumShelf.completed(): AlbumShelf {
             if (isComplete || browseId == null) return this
             val all =
@@ -222,7 +209,6 @@ internal class SubscriptionsRepository(
                     giveUpWhenRejected(
                         browseId + params,
                         {
-                            // The repository reports a failed request as an empty list.
                             GlobalYouTubeRepository.instance
                                 .getBrowseItems(browseId, params)
                                 .also { check(it.isNotEmpty()) { "The full release list is unavailable" } }
@@ -233,24 +219,18 @@ internal class SubscriptionsRepository(
                 .withPlaylistIds { browseRaw(browseId, params) }
         }
 
-        // The repository leaves out the playlist of an album in a list. One response has them all, so this saves a request per album.
         private suspend fun AlbumShelf.withPlaylistIds(loadPage: suspend () -> JsonObject): AlbumShelf {
             if (albums.none { it.playlistId == null && it.id !in albumDates && (it.year ?: Int.MAX_VALUE) >= sinceYear }) return this
             val playlistIds = attempt { loadPage() }?.albumPlaylistIds() ?: return this
             return copy(albums = albums.map { it.copy(playlistId = it.playlistId ?: playlistIds[it.id]) })
         }
 
-        /**
-         * Loads every album since [releasedSince] and returns whether none is older, so that a longer list could have more.
-         * Shelves are not fully sorted, so the whole year is checked. Saved dates keep that from happening again.
-         */
         private suspend fun loadAlbums(albums: List<AlbumReference>): Boolean {
             val (candidates, olderYears) = albums.partition { (it.year ?: Int.MAX_VALUE) >= sinceYear }
             val results = candidates.loadInParallel()
             return olderYears.isEmpty() && results.none { it == false }
         }
 
-        /** Returns null in place of an album that failed to load. */
         private suspend fun List<AlbumReference>.loadInParallel(): List<Boolean?> =
             coroutineScope {
                 map { album -> async { if (album.id in loadedAlbums) true else attempt { loadAlbumOrGiveUp(album) } } }.awaitAll()
@@ -262,7 +242,6 @@ internal class SubscriptionsRepository(
                 false
             }
 
-        // Something that YouTube keeps rejecting must not block everything that is older. A short server problem passes in time.
         private suspend fun <T> giveUpWhenRejected(
             id: String,
             load: suspend () -> T,
@@ -277,7 +256,6 @@ internal class SubscriptionsRepository(
                 giveUp()
             }
 
-        /** Returns false for an album that is older than [releasedSince], whose songs are not loaded yet. */
         private suspend fun loadAlbum(album: AlbumReference): Boolean {
             albumDates[album.id]?.let { if (it < releasedSince) return false }
             val playlistId = album.playlistId ?: browseRaw(album.id).playlistId()
@@ -292,14 +270,12 @@ internal class SubscriptionsRepository(
             albumDates[album.id] = releasedAt
             if (releasedAt < releasedSince) return false
 
-            // The feed stops at 15 entries, so the other songs share the date that is typical for the album.
             val typicalDate = dates.values.sorted()[dates.size / 2]
             val songs = loadSongs(album, playlistId)
             releases.removeAll { it.releaseId == album.id }
             songs.forEachIndexed { index, song ->
                 if (song.isUnavailable) return@forEachIndexed
                 val songDate = dates[song.id] ?: typicalDate
-                // Early singles stay with their album. Old songs on a new edition keep their own date.
                 val date = if (releasedAt - songDate <= SAME_ALBUM_CYCLE_MILLIS) releasedAt else songDate
                 releases += Release(song, date, album.id, index)
             }
@@ -307,8 +283,6 @@ internal class SubscriptionsRepository(
             return true
         }
 
-        // The album request would also store every song in the user's library database, so it is only the fallback for
-        // albums whose playlist comes back empty.
         private suspend fun loadSongs(
             album: AlbumReference,
             playlistId: String,
@@ -324,7 +298,6 @@ internal class SubscriptionsRepository(
             return songs.map { if (it.album == null) it.copy(album = AlbumTiny(album.id, album.title)) else it }
         }
 
-        /** Adds new official music videos and returns the uploads that do not need another check. */
         private suspend fun loadVideos(channelId: String): Set<String> {
             val uploads = feeds.channel(channelId).associateBy { it.videoId }
             val unchecked = uploads.values.filter { !it.isShort && it.videoId !in previous.checkedUploads }.map { it.videoId }
@@ -339,7 +312,6 @@ internal class SubscriptionsRepository(
             return uploads.keys.toSet()
         }
 
-        // Subscriptions can point at an auto-generated topic channel, whose feed is empty. The page header names the real channel.
         private suspend fun findOfficialChannelId(): String {
             val header = rawPage()["header"] as? JsonObject
             return header
@@ -367,7 +339,6 @@ internal class SubscriptionsRepository(
             try {
                 requests.withPermit { block() }.also { successes++ }
             } catch (error: Exception) {
-                // YouTubeRepository also cancels requests when its session changes, which must not stop this load.
                 if (error is CancellationException) currentCoroutineContext().ensureActive()
                 Timber.tag(LOG_TAG).w("Release request failed type=%s", error::class.simpleName)
                 failures++

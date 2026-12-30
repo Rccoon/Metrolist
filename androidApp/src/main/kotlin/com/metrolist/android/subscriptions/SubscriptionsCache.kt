@@ -27,7 +27,6 @@ internal class SubscriptionsCache(
         get() = preferences.getBoolean(HIDE_LISTENED, false)
         set(value) = preferences.edit { putBoolean(HIDE_LISTENED, value) }
 
-    /** The feed queue that is playing, kept so that it can continue after Android closes the app. */
     var queue: SubscriptionsQueueMarker?
         get() = preferences.getString(QUEUE, null)?.let { runCatching { json.decodeFromString<SubscriptionsQueueMarker>(it) }.getOrNull() }
         set(value) = preferences.edit { putString(QUEUE, value?.let { json.encodeToString(it) }) }
@@ -74,7 +73,6 @@ internal class SubscriptionsCache(
         }
     }
 
-    // Scrolling back years must not make every later start read all of it. Album dates stay, so only the songs load again.
     private fun ArtistReleases.trimmedTo(savedSince: Long): ArtistReleases {
         val (saved, dropped) = releases.partition { it.releasedAt >= savedSince || it.song.isVideoSong }
         if (dropped.isEmpty()) return this
@@ -87,7 +85,6 @@ internal class SubscriptionsCache(
         )
     }
 
-    // The account key can contain an email address, so it stays out of the file name.
     private fun file(accountKey: String): AtomicFile {
         val digest = MessageDigest.getInstance("SHA-256").digest(accountKey.encodeToByteArray())
         return AtomicFile(File(directory, digest.joinToString("") { "%02x".format(it) } + ".json"))

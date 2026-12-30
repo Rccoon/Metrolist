@@ -9,11 +9,9 @@ import kotlin.time.Duration.Companion.days
 
 private const val SAME_RECORDING_TOLERANCE_SECONDS = 2L
 
-// A later compilation or anniversary edition is a release of its own, and so is a new video for an old song.
 internal val SAME_ALBUM_CYCLE_MILLIS = 180.days.inWholeMilliseconds
 private val SAME_VIDEO_CYCLE_MILLIS = 30.days.inWholeMilliseconds
 
-// Only some uploads of a recording name its soundtrack or guests, and two songs from one soundtrack share the same suffix.
 private val TITLE_CREDIT = Regex("""\s*[(\[](?:from|feat|ft|featuring)\b[^)\]]*[)\]]""", RegexOption.IGNORE_CASE)
 
 internal data class SubscribedArtist(
@@ -25,12 +23,10 @@ internal data class SubscribedArtist(
 internal data class Release(
     val song: SongItem,
     val releasedAt: Long,
-    // The album that contains the song, or the video itself.
     val releaseId: String,
     val trackIndex: Int = 0,
 )
 
-/** A place in the feed. It sorts like the feed, so later places are older. */
 @Serializable
 data class FeedPosition(
     val releasedAt: Long,
@@ -50,7 +46,6 @@ internal data class AlbumReference(
     val year: Int? = null,
 )
 
-/** One list of albums or singles on an artist page. The page previews a few and links to the full list. */
 @Serializable
 internal data class AlbumShelf(
     val albums: List<AlbumReference>,
@@ -62,7 +57,6 @@ internal data class AlbumShelf(
 @Serializable
 internal data class ArtistReleases(
     val releases: List<Release> = emptyList(),
-    // Every album and single released since this time is in [releases].
     val loadedSince: Long = Long.MAX_VALUE,
     val isExhausted: Boolean = false,
     val shelves: List<AlbumShelf> = emptyList(),
@@ -71,18 +65,15 @@ internal data class ArtistReleases(
     val checkedUploads: Set<String> = emptySet(),
     val officialChannelId: String? = null,
     val fetchedAt: Long = 0L,
-    // False when a feed or album request failed, so the artist is retried sooner.
     val complete: Boolean = false,
 )
 
 internal data class SubscriptionSong(
     val song: SongItem,
     val position: FeedPosition,
-    // Every upload of the recording, so playing a hidden duplicate also marks this one as listened.
     val recordingIds: Set<String>,
 )
 
-/** Merges all artists' releases newest first. Artists that did not change since the last call are not matched again. */
 internal class ReleaseMerger {
     private val mergedArtists = mutableMapOf<String, Pair<ArtistReleases, List<SubscriptionSong>>>()
 
@@ -96,7 +87,6 @@ internal class ReleaseMerger {
             val merged =
                 mergedArtists[id]?.takeIf { it.first === releases }?.second
                     ?: mergeArtistReleases(releases.releases).also { mergedArtists[id] = releases to it }
-            // Two subscribed artists can share a release.
             merged.forEach { song ->
                 val shared = songs[song.song.id]
                 songs[song.song.id] = shared?.copy(recordingIds = shared.recordingIds + song.recordingIds) ?: song
@@ -124,7 +114,6 @@ private class Recording(
     ) = dates.any { abs(it - releasedAt) <= period }
 }
 
-/** Keeps one entry for each recording: the newest album version, or the audio version of a music video. */
 internal fun mergeArtistReleases(releases: List<Release>): List<SubscriptionSong> {
     val (videos, tracks) =
         releases
@@ -132,7 +121,6 @@ internal fun mergeArtistReleases(releases: List<Release>): List<SubscriptionSong
             .partition { it.song.isVideoSong }
     val recordings = LinkedHashMap<String, Recording>()
 
-    // A single is often released again on its album. Keeping the newer one means older pages never change newer ones.
     tracks.forEach { release ->
         val known = recordings[release.song.id]
         if (known != null) {
@@ -144,7 +132,6 @@ internal fun mergeArtistReleases(releases: List<Release>): List<SubscriptionSong
                 it.song.durationMatches(release.song) && it.wasReleasedWithin(SAME_ALBUM_CYCLE_MILLIS, release.releasedAt)
             }
         val song = release.song.withoutTitleCredits()
-        // The matcher skips remixes and live versions, because search results cannot tell them apart. Equal titles can.
         val match =
             candidates.firstOrNull { it.song.title.equals(song.title, ignoreCase = true) && it.song.sharesArtistWith(song) }?.song
                 ?: candidates
