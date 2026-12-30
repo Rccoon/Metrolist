@@ -44,11 +44,13 @@ import com.metrolist.shared.generated.resources.recognize_nearby_music
 import com.metrolist.shared.generated.resources.search
 import com.metrolist.shared.generated.resources.settings
 import com.metrolist.shared.generated.resources.statistics
+import com.metrolist.shared.generated.resources.subscriptions
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.LocalIsTv
 import com.metrolist.shared.ui.haptics.HapticEvent
 import com.metrolist.shared.ui.haptics.rememberMetrolistHaptics
 import com.metrolist.shared.ui.icons.MetrolistIcons
+import com.metrolist.shared.ui.icons.SubscriptionsIcons
 import com.metrolist.shared.ui.navigation.AdaptiveLayout
 import com.metrolist.shared.ui.navigation.AdaptiveNavigationItem
 import com.metrolist.shared.ui.navigation.AdaptiveNavigationScaffold
@@ -56,6 +58,7 @@ import com.metrolist.shared.ui.navigation.LocalUseDesktopUi
 import com.metrolist.shared.ui.navigation.NavigationState
 import com.metrolist.shared.ui.navigation.Navigator
 import com.metrolist.shared.ui.navigation.Screen
+import com.metrolist.shared.ui.navigation.SubscriptionsRoute
 import com.metrolist.shared.ui.navigation.isNavigationBar
 import com.metrolist.shared.ui.navigation.visibleSidebarScreens
 import com.metrolist.shared.ui.tv.tvFocusHighlight
@@ -70,6 +73,7 @@ val Screen.labelRes: StringResource?
         when (this) {
             Screen.Home -> Res.string.home
             Screen.Library -> Res.string.filter_library
+            SubscriptionsRoute -> Res.string.subscriptions
             Screen.Search -> Res.string.search
             Screen.EasterEgg -> Res.string.mysterious_fourth_tab
             Screen.Settings -> Res.string.settings
@@ -84,6 +88,7 @@ val Screen.icon: ImageVector?
         when (this) {
             Screen.Home -> MetrolistIcons.Outlined.Home
             Screen.Library -> MetrolistIcons.Outlined.LibraryMusic
+            SubscriptionsRoute -> SubscriptionsIcons.Outlined
             Screen.Search -> MetrolistIcons.Outlined.Search
             Screen.Settings -> MetrolistIcons.Outlined.Settings
             Screen.History -> MetrolistIcons.Outlined.History
@@ -97,6 +102,7 @@ val Screen.iconFilled: ImageVector?
         when (this) {
             Screen.Home -> MetrolistIcons.Filled.Home
             Screen.Library -> MetrolistIcons.Filled.LibraryMusic
+            SubscriptionsRoute -> SubscriptionsIcons.Filled
             Screen.Search -> MetrolistIcons.Filled.Search
             Screen.EasterEgg -> MetrolistIcons.Filled.QuestionMark
             Screen.Settings -> MetrolistIcons.Filled.Settings
@@ -130,7 +136,7 @@ fun MetrolistNavigationScaffold(
     val useFloatingNavigation = floatingNavigation && !useDesktopUi && !isTv
     val screens =
         if (useDesktopUi) {
-            (visibleSidebarScreens(Settings.shared.sidebarNavItems) + Screen.Search + Screen.Settings).distinct()
+            (visibleSidebarScreens(Settings.shared.sidebarNavItems) + SubscriptionsRoute + Screen.Search + Screen.Settings).distinct()
         } else if (useFloatingNavigation) {
             floatingNavigationItems()
         } else {
@@ -198,7 +204,7 @@ fun MetrolistNavigationScaffold(
                 hapticManager.perform(HapticEvent.PRESS)
                 val shouldScrollToTop =
                     navigationState.topLevelRoute == screen &&
-                        (screen == Screen.Home || screen == Screen.Library)
+                        (screen == Screen.Home || screen == Screen.Library || screen == SubscriptionsRoute)
                 navigator.navigate(screen)
                 if (shouldScrollToTop) onScrollToTop(screen)
             }
@@ -255,6 +261,7 @@ private fun floatingNavigationItems(): List<Screen> =
         if (Settings.shared.showBottomNavLibrary) add(Screen.Library)
         if (Settings.shared.showBottomNavSearch) add(Screen.Search)
         if (isEmpty()) add(Screen.EasterEgg)
+        add(SubscriptionsRoute)
     }
 
 private fun visibleNavigationItems(): List<Screen> =
@@ -263,6 +270,7 @@ private fun visibleNavigationItems(): List<Screen> =
         if (Settings.shared.showBottomNavSearch) add(Screen.Search)
         if (Settings.shared.showBottomNavLibrary) add(Screen.Library)
         if (isEmpty()) add(Screen.EasterEgg)
+        add(SubscriptionsRoute)
     }
 
 private fun Modifier.navigationLongPress(

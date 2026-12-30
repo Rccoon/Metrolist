@@ -1,0 +1,138 @@
+package com.metrolist.android.subscriptions
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import com.metrolist.android.listentogether.AndroidListenTogetherManager
+import com.metrolist.android.playback.PlayerConnection
+import com.metrolist.shared.model.SongItem
+import com.metrolist.shared.playback.MusicQueueEntry
+import com.metrolist.shared.playback.isRecommendationGeneratedQueueSource
+import com.metrolist.shared.settings.Settings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import org.koin.compose.koinInject
+import kotlin.time.Duration.Companion.seconds
+
+private const val UPCOMING_SONGS = 10
+
+@Serializable
+internal data class SubscriptionsQueueMarker(
+    val title: String,
+    val accountKey: String,
+    val hideListened: Boolean,
+    val position: FeedPosition,
+)
+
+internal fun subscriptionsAccountKey(): String = with(Settings.shared) { "${dataSyncId.ifBlank { accountEmail }}|$innerTubeAuthUser" }
+
+class SubscriptionsQueue internal constructor(
+    private val feed: SubscriptionsFeed,
+    private val cache: SubscriptionsCache,
+    private val scope: CoroutineScope,
+) {
+    private var followJob: Job? = null
+
+    fun play(
+        connection: PlayerConnection,
+        items: List<SubscriptionItem>,
+        startIndex: Int,
+        title: String,
+    ) {
+        val songs = items.map { it.song }
+        val start = songs.getOrNull(startIndex) ?: return
+        val marker =
+            SubscriptionsQueueMarker(title, subscriptionsAccountKey(), feed.state.value.hideListened, items.last().position)
+        connection.playQueue(songs, startIndex, queueTitle = title, finite = true, shuffleModeEnabled = false)
+        cache.queue = marker
+        follow(connection, marker, songs.mapTo(mutableSetOf()) { it.id }) {
+            combine(connection.currentSong, connection.queueTitle) { song, queueTitle ->
+                queueTitle == title && song != null && start.id in song.ids()
+            }.first { it }
+        }
+    }
+
+    fun resume(connection: PlayerConnection) {
+        val marker = cache.queue ?: return
+        if (followJob?.isActive == true) return
+        follow(connection, marker, mutableSetOf()) {
+            connection.queueTitle.first { it == marker.title }
+        }
+    }
+
+    private fun follow(
+        connection: PlayerConnection,
+        marker: SubscriptionsQueueMarker,
+        queuedIds: MutableSet<String>,
+        awaitQueue: suspend () -> Unit,
+    ) {
+        followJob?.cancel()
+        followJob =
+            scope.launch(Dispatchers.Main.immediate) {
+                connection.queueState.first { it.entries.isNotEmpty() }
+                if (withTimeoutOrNull(30.seconds) { awaitQueue() } != null) {
+                    val audioVersions =
+                        launch {
+                            connection.currentSong.collect { song ->
+                                val videoId = song?.originalQueueItemId
+                                if (videoId != null && videoId != song.id) feed.addAudioVersion(videoId, song.id)
+                            }
+                        }
+                    extend(connection, marker, queuedIds)
+                    connection.queueTitle.first { it != marker.title }
+                    audioVersions.cancel()
+                }
+                cache.queue = null
+            }
+    }
+
+    private suspend fun extend(
+        connection: PlayerConnection,
+        marker: SubscriptionsQueueMarker,
+        queuedIds: MutableSet<String>,
+    ) {
+        var position = marker.position
+        val upcoming =
+            combine(connection.queueState, connection.queueTitle) { queue, queueTitle ->
+                if (queueTitle != marker.title) {
+                    null
+                } else {
+                    queue.entries.drop(queue.currentIndex + 1).count { it.isFromFeed() }
+                }
+            }.distinctUntilChanged()
+        while (true) {
+            val remaining = upcoming.first { it == null || it < UPCOMING_SONGS } ?: return
+            if (AndroidListenTogetherManager.isGuestPlaybackLocked || subscriptionsAccountKey() != marker.accountKey) return
+            feed.open(marker.accountKey)
+            connection.queueState.value.entries
+                .filter { it.isFromFeed() }
+                .forEach { queuedIds += it.song.ids() }
+            val older = feed.songsAfter(marker.accountKey, position, queuedIds, marker.hideListened) ?: return
+            if (upcoming.first() == null) return
+            if (older.isNotEmpty()) connection.addToQueue(older.map { it.song })
+            val hasGrown = older.isNotEmpty() && withTimeoutOrNull(10.seconds) { upcoming.first { it == null || it > remaining } } != null
+            if (hasGrown) {
+                position = older.last().position
+                cache.queue = marker.copy(position = position)
+            } else {
+                upcoming.first { it != remaining }
+            }
+        }
+    }
+
+    private fun MusicQueueEntry.isFromFeed() = !song.queueSourceTitle.isRecommendationGeneratedQueueSource()
+
+    private fun SongItem.ids(): List<String> = listOfNotNull(id, originalQueueItemId)
+}
+
+@Composable
+fun ResumeSubscriptionsQueue(connection: PlayerConnection) {
+    val queue: SubscriptionsQueue = koinInject()
+    LaunchedEffect(queue, connection) { queue.resume(connection) }
+}
